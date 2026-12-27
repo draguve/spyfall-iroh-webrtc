@@ -101,10 +101,11 @@ def configure_round(host):
     duration = element(host, "round-minutes")
     duration.clear()
     duration.send_keys("4", Keys.TAB)
-    expected = ["Aquarium", "Book fair", "Neighborhood café"]
-    element(host, "add-location-name").send_keys(expected[-1])
+    # The custom list keeps locations in the order they were enabled.
+    expected = ["Neighborhood café", "Aquarium", "Book fair"]
+    element(host, "add-location-name").send_keys(expected[0])
     element(host, "add-location").click()
-    for location in expected[:2]:
+    for location in expected[1:]:
         if not location_check(host, location).is_selected():
             location_check(host, location).click()
     active = [
@@ -138,7 +139,8 @@ def check_round_reference(browsers, expected):
         assert not details.get_property("open")
         details.find_element(By.TAG_NAME, "summary").click()
         labels = details.find_elements(By.TAG_NAME, "label")
-        assert [label.text for label in labels] == expected
+        actual = [label.text for label in labels]
+        assert actual == expected, (expected, actual)
 
     first_checkbox = element(browsers[0], "location-reference").find_element(By.TAG_NAME, "input")
     first_checkbox.send_keys(Keys.SPACE)

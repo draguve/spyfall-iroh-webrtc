@@ -72,7 +72,11 @@ export function verifyElectorate(room, electorate, term, host, verify, predecess
             || electorateRevision(update) <= electorateRevision(originalProof.electorate)
             || !verifyElectorate(room, update, originalTerm, originalProof.electorate.data[1], verify)) return false;
       }
-      if (!recovery.updates.some(update => update.data[3].includes(host))) return false;
+      const voters = (recovery.base ?? successorElectorate(predecessor, amendment)).data[2];
+      // Older builds also certified recovery when a predecessor amendment
+      // had already applied the update that removed the current host.
+      if (!recovery.updates.some(update => update.data[3].includes(host)
+          || voters.some(([peer]) => update.data[3].includes(peer)))) return false;
       return electorateId(electorate) === electorateId(recoverElectorate(predecessor, recovery));
     }
     return electorateId(electorate) === electorateId(successorElectorate(predecessor, amendment));

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, sign, verify } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { startApp } from "../web/app.js";
-import { verifyTakeover } from "../web/takeover.js";
+import { createElectorate, makeElection, recoverElectorate, verifyTakeover } from "../web/takeover.js";
 import { characterPool, PRESETS } from "../web/locations.js";
 
 const { instance } = await WebAssembly.instantiate(
@@ -95,7 +95,8 @@ async function open(address, name, existingStorage, rejectWrite = false) {
     storage: {
       getItem: key => values.get(key) ?? null,
       setItem(key, value) {
-        if (rejectWrite) throw new DOMException("Storage full", "QuotaExceededError");
+        const reject = typeof rejectWrite === "function" ? rejectWrite(value) : rejectWrite;
+        if (reject) throw new DOMException("Storage full", "QuotaExceededError");
         values.set(key, value);
       },
     },
@@ -526,6 +527,38 @@ try {
   assert.equal(roster(cutHost)[1][0], "Kick A · Host");
   console.log("PASS: a takeover from a stale roster does not bring back a kicked seat");
 
+  const cutRoundTabs = [cutHost, cutA, cutB, cutC];
+  cutA.nodes.start.onclick();
+  pulse(cutRoundTabs, 4);
+  const beforeRoundKick = readState(cutA);
+  assert.equal(beforeRoundKick.state.phase, "playing");
+  assert.equal(beforeRoundKick.state.voters.length, 4);
+  const roundGuests = [cutHost, cutB, cutC];
+  const removedGuest = roundGuests.find(tab => seat(tab) !== beforeRoundKick.deal.spy);
+  const remainingGuests = roundGuests.filter(tab => tab !== removedGuest);
+  const cardsBeforeKick = remainingGuests.map(tab => readState(tab).card);
+  const delayedGuest = remainingGuests[0];
+  allowMessage = (_sender, to, message) => {
+    if (to === seat(delayedGuest) && message.snapshot?.kicked?.includes(seat(removedGuest))) {
+      delete message.snapshot;
+      delete message.snapshotSignature;
+    }
+    return true;
+  };
+  kick(cutA, readState(removedGuest).name);
+  pulse(cutRoundTabs, 2);
+  assert(readState(delayedGuest).state.kicked.includes(seat(removedGuest)));
+  assert.equal(delayedGuest.nodes.card.hidden, true, "The roster alone does not establish that the round continued");
+  allowMessage = () => true;
+  pulse(cutRoundTabs, 4);
+  for (const [index, guest] of remainingGuests.entries()) {
+    assert.equal(readState(guest).state.round, beforeRoundKick.state.round);
+    assert.equal(readState(guest).state.voters.length, 3);
+    assert.deepEqual(readState(guest).card, cardsBeforeKick[index]);
+    assert.equal(guest.nodes.card.hidden, false);
+  }
+  console.log("PASS: guests keep their role cards when a kick after takeover leaves the round in play");
+
   const [reducedHost, removedSuccessor, reducedB, reducedC, removedD] = await electionRoom("Reduced");
   const reducedGuests = [removedSuccessor, reducedB, reducedC, removedD];
   cutBetween([reducedHost], reducedGuests, true);
@@ -802,6 +835,172 @@ try {
   assert(afterLateKick.every(tab => readState(tab).state.term === 3));
   console.log("PASS: a late joiner syncs the predecessor proof before dealing and verifies the inherited election");
 
+  const [quorumHost, quorumSuccessor, quorumB, quorumC, quorumD] = await electionRoom("Signed quorum");
+  const quorumGuests = [quorumSuccessor, quorumB, quorumC, quorumD];
+  cutBetween([quorumHost], quorumGuests, true);
+  pulse(quorumGuests, 6);
+  kick(quorumHost, "Signed quorum C");
+  kick(quorumHost, "Signed quorum D");
+  for (const guest of quorumGuests) guest.nodes.takeover.onclick();
+  pulse(quorumGuests, 8);
+  const staleRosterPeer = seat(quorumB);
+  let delayRosterBase = true;
+  allowMessage = (_sender, to, message) => {
+    if (to === staleRosterPeer && delayRosterBase) {
+      if (message.snapshot?.electorate?.data?.[2].length === 6) {
+        delete message.snapshot;
+        delete message.snapshotSignature;
+      }
+      delete message.rosterBase;
+    }
+    return true;
+  };
+  const quorumLate = await open(quorumSuccessor.nodes.invite.value, "Signed quorum late");
+  cutBetween([quorumHost], [quorumLate], true);
+  pulse([...quorumGuests, quorumLate], 8);
+  assert.equal(readState(quorumLate).state.electorate.data[2].length, 6);
+  assert(Array.isArray(readState(quorumLate).state.electorate.signature));
+  assert.equal(readState(quorumB).state.electorate.data[2].length, 5);
+  blocked.add(seat(quorumSuccessor));
+  cutBetween([quorumHost], [...quorumGuests, quorumLate], false);
+  const quorumVoters = [quorumHost, quorumB, quorumLate];
+  pulse([...quorumVoters, quorumC, quorumD], 12);
+  assert.equal(readState(quorumB).state.electorate.data[2].length, 3);
+  assert(readState(quorumB).state.electorate.amendment);
+  delayRosterBase = false;
+  pulse([...quorumVoters, quorumC, quorumD], 8);
+  allowMessage = () => true;
+  for (const voter of quorumVoters) {
+    assert.equal(readState(voter).state.electorate.data[2].length, 4);
+    assert.equal(readState(voter).state.kicked.length, 2);
+    assert(readState(voter).state.electorate.data[2].some(([peer]) => peer === seat(quorumLate)));
+    voter.nodes.takeover.onclick();
+  }
+  pulse(quorumVoters, 10);
+  assert(quorumVoters.every(tab => readState(tab).state.term === 3));
+  console.log("PASS: a signed roster received after an inherited kick restores the successor's admitted seat");
+
+  const [amendmentHost, amendmentA, amendmentB, amendmentC, amendmentD] = await electionRoom("Amendment");
+  const amendmentGuests = [amendmentA, amendmentB, amendmentC, amendmentD];
+  cutBetween([amendmentHost], amendmentGuests, true);
+  pulse(amendmentGuests, 6);
+  kick(amendmentHost, "Amendment B");
+  const firstAmendment = readState(amendmentHost).state.electorate;
+  for (const guest of amendmentGuests) guest.nodes.takeover.onclick();
+  pulse(amendmentGuests, 8);
+  blocked.add(seat(amendmentA));
+  pulse([amendmentB, amendmentC, amendmentD], 6);
+  for (const guest of [amendmentB, amendmentC, amendmentD]) guest.nodes.takeover.onclick();
+  pulse([amendmentB, amendmentC, amendmentD], 8);
+  assert.equal(readState(amendmentC).state.term, 3);
+
+  const observer = players.get(seat(amendmentC));
+  observer.receive(seat(amendmentD), { type: "presence", rosterUpdate: firstAmendment }, "Direct");
+  assert(readState(amendmentC).state.electorate.recovery);
+  const previousSeats = readState(amendmentA).state.players.filter(player => player.id !== seat(amendmentB));
+  const predecessorHost = seat(amendmentA);
+  const laterAmendment = createElectorate(observer.room, {
+    term: 2, host: predecessorHost, version: 8, kicked: [seat(amendmentB)],
+    players: [...previousSeats, { id: "newlyadded", name: "Added by predecessor" }],
+  }, payload => [...sign(null, Buffer.from(payload), signingKeys.get(predecessorHost).privateKey)]);
+  observer.receive(predecessorHost, { type: "presence", rosterUpdate: laterAmendment }, "Direct");
+  const amendedState = readState(amendmentC).state;
+  assert.equal(amendedState.electorate.recovery, undefined);
+  assert.deepEqual(amendedState.electorate.amendment, laterAmendment);
+  assert(amendedState.electorate.data[2].some(([peer]) => peer === "newlyadded"));
+
+  const amendmentHistory = new Map(readState(amendmentC).takeovers);
+  const predecessor = amendmentHistory.get(2);
+  const legacyRecovery = recoverElectorate(predecessor, { amendment: laterAmendment, updates: [firstAmendment] });
+  assert.deepEqual(legacyRecovery.data, amendedState.electorate.data);
+  const nominee = seat(amendmentC);
+  const legacyVoters = [amendmentHost, amendmentA, amendmentC].map(tab => {
+    const id = seat(tab);
+    const link = { id, verify: verifyPeer,
+      sign: payload => [...sign(null, Buffer.from(payload), signingKeys.get(id).privateKey)] };
+    return { id, election: makeElection(observer.room, legacyRecovery, link, rules.has_majority) };
+  });
+  for (const { election } of legacyVoters) election.cast(nominee);
+  for (let exchange = 0; exchange < 3; exchange++) {
+    for (const sender of legacyVoters) for (const receiver of legacyVoters) {
+      if (sender !== receiver) receiver.election.receive(sender.id, sender.election.outgoing());
+    }
+  }
+  const legacyProof = legacyVoters.find(voter => voter.id === nominee).election.proof();
+  assert(legacyProof);
+  assert(verifyTakeover(observer.room, legacyProof, 3, seat(amendmentB),
+    verifyPeer, rules.has_majority, predecessor, amendmentHistory));
+  console.log("PASS: takeover proofs certified with a redundant host kick remain verifiable");
+
+  blocked.add(seat(amendmentB));
+  pulse([amendmentC], 6);
+  assert.equal(amendmentC.nodes.takeover.hidden, false);
+  console.log("PASS: a newer amendment that includes an older kick preserves the election");
+
+  const [legacyHost, legacyA, legacyB, legacyC, legacyD] = await electionRoom("Legacy");
+  const legacyGuests = [legacyA, legacyB, legacyC, legacyD];
+  blocked.add(seat(legacyHost));
+  pulse(legacyGuests, 6);
+  for (const guest of legacyGuests) guest.nodes.takeover.onclick();
+  pulse(legacyGuests, 8);
+  blocked.add(seat(legacyA));
+  pulse([legacyB, legacyC, legacyD], 6);
+  for (const guest of [legacyB, legacyC, legacyD]) guest.nodes.takeover.onclick();
+  pulse([legacyB, legacyC, legacyD], 8);
+  assert.equal(readState(legacyB).state.term, 3);
+  const [legacyKey, legacyValue] = [...legacyB.values.entries()][0];
+  const partial = JSON.parse(legacyValue);
+  partial.takeovers = partial.takeovers.filter(([term]) => term !== 1);
+  delete partial.state.hostHistory;
+  delete partial.snapshotSignature;
+  legacyB.values.set(legacyKey, JSON.stringify(partial));
+  let withholdLegacy = true;
+  const legacyOwner = seat(legacyB);
+  allowMessage = (_sender, to, message) => {
+    if (withholdLegacy && to === legacyOwner) delete message.historyProof;
+    return true;
+  };
+  const migrated = await open(legacyB.browser.location.href, undefined, legacyB.values);
+  const newLegacyPlayer = await open(migrated.nodes.invite.value, "Joined after upgrade");
+  const upgradedRoom = [migrated, legacyC, legacyD, newLegacyPlayer];
+  pulse(upgradedRoom, 6);
+  assert.equal(readState(migrated).takeovers.length, 1);
+  assert.equal(newLegacyPlayer.nodes.status.textContent, "Syncing room history…");
+  withholdLegacy = false;
+  pulse(upgradedRoom, 10);
+  allowMessage = () => true;
+  assert.deepEqual(readState(migrated).state.hostHistory, [seat(legacyHost), seat(legacyA), seat(migrated)]);
+  assert.equal(readState(migrated).takeovers.length, 2);
+  assert.equal(readState(newLegacyPlayer).takeovers.length, 2);
+  migrated.nodes.start.onclick();
+  assert(readState(migrated).deal.roster.includes(seat(newLegacyPlayer)));
+  pulse(upgradedRoom, 5);
+  assert.equal(newLegacyPlayer.nodes.phase.textContent, "Round in play");
+  console.log("PASS: an upgraded host restores a missing predecessor proof and deals in a new guest");
+
+  const legacyQuotaSave = readState(migrated);
+  delete legacyQuotaSave.state.hostHistory;
+  delete legacyQuotaSave.snapshotSignature;
+  const legacyBeforeWrite = JSON.stringify(legacyQuotaSave);
+  const quotaStorage = new Map([[legacyKey, legacyBeforeWrite]]);
+  const oldConsoleError = console.error;
+  const quotaReports = [];
+  console.error = error => quotaReports.push(error);
+  try {
+    const rejectedMigration = await open(migrated.browser.location.href, undefined, quotaStorage,
+      value => Boolean(JSON.parse(value).state?.hostHistory));
+    assert.equal(rejectedMigration.nodes.entry.hidden, false);
+    assert.equal(rejectedMigration.nodes.enter.disabled, false);
+    assert.equal(rejectedMigration.nodes.room.hidden, true);
+    assert.match(rejectedMigration.nodes.status.textContent, /could not be saved.*storage/i);
+    assert.equal(quotaReports[0]?.cause?.name, "QuotaExceededError");
+    assert.equal(quotaStorage.get(legacyKey), legacyBeforeWrite);
+    assert.equal(players.has(legacyOwner), false, "Close the connection if the startup migration cannot be saved");
+  } finally {
+    console.error = oldConsoleError;
+  }
+  console.log("PASS: a quota failure during startup migration leaves the form usable and closes the connection");
+
   const mergeHost = await open("https://example.test/", "Preset mixer");
   addLocation(mergeHost, "Home office");
   mergeHost.nodes["enable-all-locations"].onclick();
@@ -813,6 +1012,15 @@ try {
   mergeHost.nodes["save-preset"].onclick();
   assert.equal(readState(mergeHost).state.settings.preset, "Combined");
   assert.deepEqual(readState(mergeHost).state.settings.locations, combined);
+  checkLocation(mergeHost, "Lighthouse", false);
+  mergeHost.nodes["preset-name"].value = "  coMBined  ";
+  mergeHost.nodes["save-preset"].onclick();
+  assert.match(mergeHost.nodes["settings-status"].textContent, /already in use/);
+  assert.equal(readState(mergeHost).state.settings.preset, "Custom");
+  mergeHost.nodes["location-preset"].value = "Combined";
+  mergeHost.nodes["location-preset"].onchange();
+  assert.deepEqual(readState(mergeHost).state.settings.locations, combined);
+  console.log("PASS: a duplicate preset name cannot overwrite the saved location list");
   for (const location of Object.values(PRESETS).flat()) {
     const pool = characterPool(location);
     assert(pool.length >= 9 && new Set(pool).size === pool.length);

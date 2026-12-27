@@ -127,6 +127,8 @@ export async function startApp({
     let deal = saved?.deal ?? null;
     let election = null;
     const takeovers = new Map(saved?.takeovers ?? []);
+    const pendingHistory = new Map();
+    let receivedRosterBase = saved?.receivedRosterBase;
     const rosterUpdates = new Map(saved?.rosterUpdates ?? []);
     const enabledPresets = new Map(saved?.enabledPresets ?? []);
     let announced = false;
@@ -161,7 +163,7 @@ export async function startApp({
     function save() {
       storage.setItem(key, JSON.stringify({
         name, seed, state, card, deal, spyVote, spyVotes: [...spyVotes], markedLocations: [...markedLocations],
-        election: election?.saved(), takeovers: [...takeovers], rosterUpdates: [...rosterUpdates],
+        election: election?.saved(), takeovers: [...takeovers], rosterUpdates: [...rosterUpdates], receivedRosterBase,
         enabledPresets: [...enabledPresets], extraLocations: [...extraLocations],
         snapshotSignature: latestSnapshot?.snapshot === state ? latestSnapshot.snapshotSignature : undefined,
       }));
@@ -197,6 +199,17 @@ export async function startApp({
         if (!takeovers.has(term)) return term;
       }
       return state.term;
+    }
+
+    function requestedHistoryTerm() {
+      if (isHost() && !state.hostHistory) {
+        // Older saves may only know the end of the chain. Work back from
+        // the current host, then verify the recovered proofs in term order.
+        for (let term = state.term - 1; term >= 1; term--) {
+          if (!takeovers.has(term) && !pendingHistory.has(term)) return term;
+        }
+      }
+      return nextHistoryTerm();
     }
 
     function readyToDeal() {
@@ -503,8 +516,10 @@ export async function startApp({
         state.electorate = createElectorate(room, state, link.sign);
         syncElection();
       }
-      save();
-      render();
+      if (announced) {
+        save();
+        render();
+      }
     }
 
     function send(peer, message) {
@@ -529,6 +544,8 @@ export async function startApp({
       }
       const peers = new Set(state?.players.map(player => player.id) ?? []);
       const update = publicUpdate();
+      const base = rosterBase();
+      const rosterRevision = electorateRevision(base);
       const rosters = [...rosterUpdates.values()];
       const rosterUpdate = rosters.length ? rosters[nextRosterUpdate++ % rosters.length] : undefined;
       peers.add(anchor);
@@ -541,11 +558,12 @@ export async function startApp({
         }
         send(peer, {
           type: "presence", name, term: state?.term, version: state?.version,
-          signedSnapshot: Boolean(update.snapshotSignature), historyNext: nextHistoryTerm(),
+          signedSnapshot: Boolean(update.snapshotSignature), historyNext: requestedHistoryTerm(),
           historyProof: known?.historyNext !== known?.term ? takeovers.get(known?.historyNext) : undefined,
           election: election?.outgoing(),
           takeover: takeovers.get(known?.term),
-          rosterUpdate,
+          rosterUpdate, rosterRevision,
+          rosterBase: known?.term !== state?.term || (known?.rosterRevision ?? 0) < rosterRevision ? base : undefined,
           ...(known?.term !== state?.term || known?.version !== state?.version || !known?.signedSnapshot ? update : {}),
           spyVote: peer === state?.host ? spyVote : undefined,
           confirmedSpyVote: isHost() && state.phase === "playing" && spyVotes.has(peer)
@@ -597,8 +615,9 @@ export async function startApp({
       pulse();
     }
 
-    function clearRound() {
-      deal = card = spyVote = null;
+    function clearRound({ keepCard = false } = {}) {
+      if (!keepCard) card = null;
+      deal = spyVote = null;
       spyVotes.clear();
       acknowledgments.clear();
       markedLocations.clear();
@@ -663,39 +682,60 @@ export async function startApp({
       pulse();
     }
 
+    function rosterBase() {
+      const electorate = state?.electorate;
+      const local = electorate?.recovery?.base ?? (Array.isArray(electorate?.signature) ? electorate : undefined);
+      if (receivedRosterBase?.data?.[0] !== state?.term
+          || electorateRevision(receivedRosterBase) <= electorateRevision(local)) return local;
+      return receivedRosterBase;
+    }
+
+    function receiveRosterBase(base) {
+      if (!state || !Array.isArray(base?.signature) || electorateRevision(base) <= electorateRevision(rosterBase())
+          || !verifyElectorate(room, base, state.term, state.host, link.verify)) return;
+      receivedRosterBase = base;
+      for (const update of rosterUpdates.values()) reconcileRoster(update);
+      save();
+    }
+
     function reconcileRoster(update) {
       const proof = takeovers.get(update?.data?.[0]);
       if (!proof || !update) return;
       const [, , before] = proof.electorate.data;
       const [, , after, excluded] = update.data;
-      const kicked = [...new Set([...(state.kicked ?? []), ...excluded])];
+      const signedBase = rosterBase();
+      const [, , signedPlayers, signedKicks] = signedBase?.data ?? [];
+      const kicked = [...new Set([...(state.kicked ?? []), ...excluded, ...(signedKicks ?? [])])];
       const players = state.players.filter(player => !kicked.includes(player.id));
-      for (const [peer, name] of after) {
-        if (players.length < 10 && !kicked.includes(peer) && !players.some(player => player.id === peer)
-            && !before.some(([previous]) => previous === peer)) players.push({ id: peer, name });
+      const additions = [...(signedPlayers ?? []), ...after.filter(([peer]) => !before.some(([old]) => old === peer))];
+      for (const [peer, name] of additions) {
+        if (players.length < 10 && !kicked.includes(peer) && !players.some(player => player.id === peer)) {
+          players.push({ id: peer, name });
+        }
       }
       const fields = { players, kicked };
       const previous = state.electorate;
-      const priorAmendment = previous?.recovery?.amendment ?? previous?.amendment;
-      const immediateUpdate = update.data[0] === state.term - 1;
-      const newerAmendment = immediateUpdate && electorateRevision(update) > electorateRevision(priorAmendment);
-      if (kicked.includes(state.host) && (!immediateUpdate || previous?.recovery)) {
-        const predecessor = takeovers.get(state.term - 1);
-        if (predecessor) {
-          const base = previous?.recovery?.base ?? (Array.isArray(previous?.signature) ? previous : undefined);
-          const amendment = newerAmendment ? update : priorAmendment;
-          const updates = [...rosterUpdates.values()].filter(checkpoint => checkpoint.data[0] < state.term
-            && checkpoint.data[3].length > 0);
-          const recovery = recoverElectorate(predecessor, { base, amendment, updates });
-          if (electorateId(recovery) !== electorateId(previous)) fields.electorate = recovery;
-        }
-      } else if (newerAmendment && (previous?.signature === null || kicked.includes(state.host))) {
-        fields.electorate = successorElectorate(proof, update);
+      const predecessor = takeovers.get(state.term - 1);
+      if (predecessor) {
+        const amendment = rosterUpdates.get(state.term - 1) ?? previous?.recovery?.amendment ?? previous?.amendment;
+        const base = signedBase ?? successorElectorate(predecessor, amendment);
+        const voters = new Set(base.data[2].map(([peer]) => peer));
+        const updates = [...rosterUpdates.values()].filter(checkpoint => checkpoint.data[0] < state.term
+          && checkpoint.data[3].some(peer => voters.has(peer)));
+        const electorate = updates.length
+          ? recoverElectorate(predecessor, { base: signedBase, amendment, updates }) : base;
+        if (electorateId(electorate) !== electorateId(previous)) fields.electorate = electorate;
       }
       if (!fields.electorate && players.length === state.players.length
           && kicked.length === (state.kicked?.length ?? 0)
           && players.every((player, index) => player.id === state.players[index].id)) return;
-      if (state.voters?.some(peer => kicked.includes(peer))) Object.assign(fields, clearRound());
+      if (state.voters?.some(peer => kicked.includes(peer))) {
+        // The current host's roster can arrive before its round snapshot.
+        // Keep the guest's card in case that snapshot continues the round.
+        const keepCard = !isHost() && !kicked.includes(id) && !kicked.includes(state.host)
+          && state.phase === "playing" && !state.voters.some(peer => excluded.includes(peer));
+        Object.assign(fields, clearRound({ keepCard }));
+      }
       if (isHost() && !kicked.includes(id)) revise(fields);
       else {
         state = { ...state, ...fields };
@@ -726,7 +766,50 @@ export async function startApp({
       }
     }
 
+    function publishRecoveredHistory() {
+      if (!isHost() || state.term <= 1 || state.hostHistory) return;
+      const verified = new Map();
+      const hosts = [];
+      let successor;
+      for (let term = 1; term < state.term; term++) {
+        const proof = takeovers.get(term) ?? pendingHistory.get(term);
+        const previousHost = proof?.electorate?.data?.[1];
+        if (!proof) return;
+        if ((successor && previousHost !== successor)
+            || !verifyTakeover(room, proof, term, previousHost, link.verify,
+              core.has_majority, verified.get(term - 1), verified)) {
+          pendingHistory.clear();
+          return;
+        }
+        verified.set(term, proof);
+        hosts.push(previousHost);
+        successor = proof.nominee;
+      }
+      if (successor !== state.host) {
+        pendingHistory.clear();
+        return;
+      }
+      for (const [term, proof] of verified) {
+        if (!takeovers.has(term)) rememberProof(term, proof);
+      }
+      pendingHistory.clear();
+      revise({ hostHistory: [...hosts, id] });
+      for (const update of rosterUpdates.values()) reconcileRoster(update);
+      syncElection();
+      if (announced) save();
+    }
+
     function receiveHistoryProof(proof) {
+      if (isHost() && !state.hostHistory) {
+        const term = requestedHistoryTerm();
+        const next = takeovers.get(term + 1) ?? pendingHistory.get(term + 1);
+        const expected = term === state.term - 1 ? id : next?.electorate?.data?.[1];
+        if (term < state.term && proof.electorate?.data?.[0] === term && proof.nominee === expected) {
+          pendingHistory.set(term, proof);
+          publishRecoveredHistory();
+        }
+        return;
+      }
       const term = nextHistoryTerm();
       if (!state?.hostHistory || term >= state.term || proof.nominee !== state.hostHistory[term]
           || !verifyTakeover(room, proof, term, state.hostHistory[term - 1], link.verify,
@@ -745,7 +828,7 @@ export async function startApp({
       rememberProof(state.term, proof);
       const previousHosts = state.hostHistory
         ?? [...takeovers].sort(([a], [b]) => a - b).map(([, entry]) => entry.electorate.data[1]);
-      const hostHistory = [...previousHosts, proof.nominee];
+      const hostHistory = previousHosts.length === state.term ? [...previousHosts, proof.nominee] : undefined;
       state = {
         term: state.term + 1, version: 1, host: proof.nominee, hostHistory,
         players: seats.map(([id, name]) => ({ id, name })), kicked: excluded, settings: state.settings,
@@ -772,6 +855,7 @@ export async function startApp({
       if (!announced || !message || !ID.test(peer) || peer === id || kicked()) return;
       if (message.type === "presence" && message.takeover) applyTakeover(message.takeover);
       if (message.type === "presence" && message.rosterUpdate && state) receiveRosterUpdate(message.rosterUpdate);
+      if (message.type === "presence" && message.rosterBase) receiveRosterBase(message.rosterBase);
       if (kicked()) {
         render();
         return;
@@ -790,7 +874,8 @@ export async function startApp({
       seen.set(peer, {
         ...seen.get(peer), at: Date.now(), path, reset: false,
         ...(message.type === "presence" ? {
-          term: message.term, version: message.version, signedSnapshot: message.signedSnapshot, historyNext: message.historyNext,
+          term: message.term, version: message.version, signedSnapshot: message.signedSnapshot,
+          historyNext: message.historyNext, rosterRevision: message.rosterRevision,
         } : {}),
       });
       if (message.type === "presence") {
@@ -831,12 +916,12 @@ export async function startApp({
       state.electorate = createElectorate(room, state, link.sign);
       state.version++;
     }
-    if (isHost() && state.term > 1 && !state.hostHistory && takeovers.size === state.term - 1) {
-      const hosts = [...takeovers].sort(([a], [b]) => a - b).map(([, proof]) => proof.electorate.data[1]);
-      state = { ...state, hostHistory: [...hosts, id], version: state.version + 1 };
+    if (state?.hostHistory && state.hostHistory.length !== state.term) {
+      state = { ...state, hostHistory: undefined };
     }
     syncElection(saved?.election);
     try {
+      publishRecoveredHistory();
       save();
     } catch (error) {
       void link.close?.().catch(() => {});
@@ -896,8 +981,12 @@ export async function startApp({
       if (!settingsEditable()) return;
       const preset = $("preset-name").value.trim();
       const settings = { ...(state.settings ?? DEFAULT_SETTINGS), preset };
-      if (!validSettings(settings) || [CUSTOM, ...Object.keys(PRESETS)].some(name => name.toLowerCase() === preset.toLowerCase())) {
-        $("settings-status").textContent = "Enter a new preset name up to 24 characters.";
+      if (!validSettings(settings)) {
+        $("settings-status").textContent = "Enter a preset name up to 24 characters.";
+        return;
+      }
+      if ([CUSTOM, ...Object.keys(PRESETS), ...localPresets.keys()].some(name => name.toLowerCase() === preset.toLowerCase())) {
+        $("settings-status").textContent = "That preset name is already in use. Choose a different name.";
         return;
       }
       localPresets.set(preset, settings.locations);
