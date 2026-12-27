@@ -143,6 +143,35 @@ try {
   assert.deepEqual(received.at(-1), ["C", "update over direct", "Direct"]);
   console.log("PASS: a pending direct dial does not block the relay");
 
+  const isolated = [];
+  attachTransport(node("F"), room, (peer, message, path) => isolated.push([peer, message, path]));
+  const encoder = new TextEncoder();
+  const frame = value => encoder.encode(JSON.stringify(value) + "\n");
+
+  const [foreign, foreignInbound] = connectionPair("Foreign", "F");
+  mailboxes.get("F").push(foreignInbound);
+  const foreignStream = await foreign.open();
+  await foreignStream.send(frame({ room: "another-room", path: "Direct" }));
+  await foreignStream.send(frame({ room, message: "discard this" }));
+  await flush();
+  assert.deepEqual(isolated, []);
+
+  const [correct, correctInbound] = connectionPair("Correct", "F");
+  mailboxes.get("F").push(correctInbound);
+  const stream = await correct.open();
+  const handshake = frame({ room, path: "Direct" });
+  await stream.send(handshake.subarray(0, 5));
+  await stream.send(handshake.subarray(5));
+  const accented = frame({ room, message: "Café" });
+  const splitAt = accented.indexOf(0xc3) + 1;
+  await stream.send(accented.subarray(0, splitAt));
+  await flush();
+  assert.deepEqual(isolated, []);
+  await stream.send(Uint8Array.from([...accented.subarray(splitAt), ...frame({ room, message: "next" })]));
+  await flush();
+  assert.deepEqual(isolated, [["Correct", "Café", "Direct"], ["Correct", "next", "Direct"]]);
+  console.log("PASS: room isolation, split UTF-8 framing and multiple messages in a chunk");
+
   console.log("PASS: bootstrap failure, early direct retry, cooldown, live upgrade and direct precedence");
 } finally {
   Date.now = realNow;

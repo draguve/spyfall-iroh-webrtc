@@ -1,10 +1,12 @@
 # Spyfall
 
-A browser party game for 3–10 players. One player is the spy. Everyone else sees the same location. Ask questions aloud and vote for a suspect in the app. The round reveals the tally and the spy when everyone dealt into the round has voted.
+A browser party game for 3–10 players. One player is the spy. Everyone else sees the same location. A random roll chooses who asks the first question. Ask questions aloud and vote for a suspect in the app. Everyone dealt into the round gets a ballot. The reveal shows a tally chart and who voted for whom, with the spy's ballot marked and excluded from the tally. Open **Possible locations** during the round to see the location pool and check off locations privately.
+
+Between rounds, **Host options** lets you set the round length from 1 to 60 minutes, switch between the **SpyFall** and **SpyFall2** location presets, enable specific locations, and save custom presets. The built-in presets each contain 12 original locations for this app. They are separate from the boxed game's decks. The spy gets neither the location nor a character assignment. Other players get the location and, by default, a distinct original character role. Built-in locations have their own roles in addition to a shared set, and custom locations use the shared set. The host can turn character roles off. One checklist contains locations from every preset. Changing a checkbox immediately switches the current selection to **Custom**. You can add locations and save the selection under a new name from those same controls. Custom presets are saved in the host's browser. The active settings are shared with the room and fixed when the host starts dealing.
 
 ## Build and play
 
-Use Rust with the WebAssembly target, `wasm-bindgen-cli` 0.2.118, and a clang that can compile C to WebAssembly. On macOS, install one with `brew install llvm`. The build script finds Homebrew LLVM automatically. To use another compatible clang, set `CC_wasm32_unknown_unknown` to its path.
+Use Python 3, Rust with the WebAssembly target, `wasm-bindgen-cli` 0.2.118, and a clang that can compile C to WebAssembly. On macOS, install one with `brew install llvm`. The build script finds Homebrew LLVM automatically. To use another compatible clang, set `CC_wasm32_unknown_unknown` to its path.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -19,27 +21,28 @@ For a GitHub Pages project site, publish the built contents of `web/`. Opening t
 
 ## Connections and returning players
 
-The browsers try a direct WebRTC connection with SuddenlyHazel's iroh transport, then dial through an iroh relay if the direct attempt fails. The static host serves the files. Game traffic travels between the browsers using the direct or relay connection. The iroh relays are used for bootstrapping, so internet access is required.
+The browsers try a direct WebRTC connection with SuddenlyHazel's iroh transport, then dial through an iroh relay if the direct attempt fails. The static host serves the files. Game traffic travels between the browsers using the direct or relay connection. The iroh relays are used for bootstrapping, so internet access is required. The build applies a local override to iroh-webrtc-transport 0.1.0-alpha.2 so a new direct dial reuses the browser endpoint instead of shutting down existing connections.
 
 The roster shows the path from your device to each player. **Direct** means the peer was reached through the WebRTC-only dial. **Relay** means the peer was reached through the iroh relay dial. **Away** means the browser has gone several seconds without hearing from that player. An away player keeps their seat. A connected peer can forward the latest signed public room state if your link to the host stalls. Private roles and vote submissions still travel between the player and host. Open **Connection details** to see the latest local WebRTC error for a relay connection. A relay link periodically retries direct while continuing to carry game traffic.
 
-The game saves your name, 32-byte iroh endpoint secret, role, vote, and public room state in local storage for this site and room. The invite carries a room ID and the host’s public endpoint ID. The secret stays on the device. To resume after closing the page, reopen the invite on the same browser profile. The eight-minute round uses a deadline, so the timer keeps going when the host is away. The host deals privately and waits for everyone included in the deal to acknowledge their role before starting the timer. The host can cancel a stalled deal. If the host leaves mid-round, a strict majority of the existing roster can vote to abandon that round and return to the lobby with a new host. If the nominee goes away, players can vote for a replacement. Browsers keep signed takeover records so a player can catch up after missing multiple elections. In an existing room from an older build, the host must load the updated app once to publish the roster used for future takeovers. The dealer knows the full assignment, so the game assumes a trusted dealer.
+The game saves your name, 32-byte iroh endpoint secret, role, vote, and public room state in local storage for this site and room. The invite carries a room ID and the host’s public endpoint ID. The secret stays on the device. To resume after closing the page, reopen the invite on the same browser profile. The default round lasts eight minutes. It uses a deadline, so the timer keeps going when the host is away. The host deals privately and waits for everyone included in the deal to acknowledge their role before starting the timer. The host can cancel a stalled deal. If the host leaves mid-round, a strict majority of the existing roster can vote to abandon that round and return to the lobby with a new host. If the nominee goes away or nominations split, players can move their vote to a higher attempt. Browsers keep signed takeover records so a player can catch up after missing multiple elections. A certified takeover supplies the next electorate even if the successor is offline. Newly admitted players catch up on the signed election history before they are eligible for a deal. When devices reconnect after a partition, they exchange newer host-signed roster revisions so an older election proof cannot erase a known kick. In an existing room from an older build, the host must load the updated app once to publish the roster used for future takeovers. The dealer knows the full assignment, so the game assumes a trusted dealer.
 
 New guests can join in the lobby and after a reveal. Duplicate names are numbered in the roster and on the ballot. The host can stop a round and return everyone to the lobby without revealing it. The host can also remove an away or connected seat. Kicking the spy or leaving fewer than three players ends the round. Otherwise, the removed seat no longer counts toward voting, and players who voted for that seat can vote again.
 
 ## Tests
 
-```sh
-./build.sh --core-only
-node tests/state.mjs
-node tests/transport.mjs
-```
-
-The state test runs the actual Rust/Wasm rules with simulated peer messages. It covers dealing, host disappearance, reopening, takeover retries and catch-up, voting, kicking, stopping, late arrivals, duplicate names, and a full storage quota. The transport test uses simulated streams to check relay fallback, automatic direct upgrade, and which connection takes priority.
+Run the build and offline checks with Node.js 22+ and uv.
 
 ```sh
-./build.sh
-uv run tests/browser.py
+uv run tests/check.py
 ```
 
-The standalone Selenium script uses three independent Chrome profiles and the real iroh transport. It checks connection paths, private role cards, host recovery, vote-triggered reveal, stopping a round, and kicking a disconnected seat. It serves the static files locally by default. Pass `--url` to test a hosted build, `--headed` to see the browser windows, or `--require-direct` to fail when no host connection becomes direct. It prints available WebRTC failure details for relay connections.
+The offline suite exercises the compiled Wasm rules and iroh signature verifier, plus simulated phone reconnects, missed updates, vote tallies, preset settings, round timing, late arrivals, away seats, stalled deals, kicking, and takeover partitions. The transport tests cover framing, room isolation, relay fallback, and direct path upgrades.
+
+To also run Selenium with live iroh connections, use:
+
+```sh
+uv run tests/check.py --browser
+```
+
+Add `--require-direct` to make a direct host connection mandatory. The Selenium script opens Chrome profiles and checks the invite URL, custom presets, timer, first question, private checklist, host reconnect, vote breakdown, stopping a round, and late admission. To target a deployed site or show the browser windows, run `uv run tests/browser.py --url YOUR_URL` or `uv run tests/browser.py --headed` directly.

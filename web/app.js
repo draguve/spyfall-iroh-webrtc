@@ -1,12 +1,13 @@
 import { openIroh } from "./transport.js";
-import { createElectorate, makeElection, verifyElectorate, verifyTakeover } from "./takeover.js";
+import {
+  createElectorate, electorateId, electorateRevision, makeElection, recoverElectorate, successorElectorate,
+  verifyElectorate, verifyTakeover,
+} from "./takeover.js";
 
-const LOCATIONS = [
-  "Aquarium", "Botanical garden", "Train station", "Mountain lodge",
-  "Planetarium", "Public library", "Night market", "Film studio",
-  "Lighthouse", "Ice rink", "Ferry terminal", "Rooftop garden",
-];
-const ROUND_MS = 8 * 60_000;
+import { DEFAULT_SETTINGS, PRESETS, characterPool, locationLabel, validLocations, validSettings } from "./locations.js";
+
+const CUSTOM = "Custom";
+const CUSTOM_PRESETS_KEY = "spyfall:custom-location-presets";
 const PULSE_MS = 1500;
 const AWAY_MS = 7000;
 const ID = /^[a-zA-Z0-9]{8,128}$/;
@@ -57,7 +58,7 @@ function validSnapshot(value) {
     && value.players.every(player => player && ID.test(player.id)
       && typeof player.name === "string" && player.name.length <= 24)
     && new Set(value.players.map(player => player.id)).size === value.players.length
-    && value.players.some(player => player.id === value.host)
+    && (value.players.some(player => player.id === value.host) || (Array.isArray(value.kicked) && value.kicked.includes(value.host)))
     && ["lobby", "playing", "revealed"].includes(value.phase)
     && (value.phase === "lobby" || (ROOM.test(value.round) && Number.isFinite(value.deadline)))
     && (value.kicked === undefined || (Array.isArray(value.kicked)
@@ -70,7 +71,20 @@ function validSnapshot(value) {
     && (value.tally === undefined || (Array.isArray(value.tally)
       && value.tally.every(entry => entry && value.voters?.includes(entry.id)
         && Number.isSafeInteger(entry.count) && entry.count > 0)))
-    && (value.phase !== "revealed" || (LOCATIONS.includes(value.location)
+    && (value.hostHistory === undefined || (Array.isArray(value.hostHistory)
+      && value.hostHistory.length === value.term
+      && value.hostHistory.every(host => typeof host === "string" && ID.test(host))
+      && value.hostHistory.at(-1) === value.host))
+    && (value.settings === undefined || validSettings(value.settings))
+    && (value.roundLocations === undefined || validLocations(value.roundLocations))
+    && (value.starter === undefined || (value.voters?.includes(value.starter)
+      && Number.isInteger(value.starterRoll) && value.starterRoll >= 1 && value.starterRoll <= 10))
+    && (value.ballots === undefined || (value.phase === "revealed" && Array.isArray(value.ballots)
+      && value.ballots.length <= (value.voters?.length ?? 0)
+      && value.ballots.every(row => Array.isArray(row) && row.length === 2
+        && row.every(peer => value.voters.includes(peer)))
+      && new Set(value.ballots.map(([voter]) => voter)).size === value.ballots.length))
+    && (value.phase !== "revealed" || ((value.roundLocations ?? DEFAULT_SETTINGS.locations).includes(value.location)
       && value.players.some(player => player.id === value.spy)));
 }
 
@@ -113,6 +127,8 @@ export async function startApp({
     let deal = saved?.deal ?? null;
     let election = null;
     const takeovers = new Map(saved?.takeovers ?? []);
+    const rosterUpdates = new Map(saved?.rosterUpdates ?? []);
+    const enabledPresets = new Map(saved?.enabledPresets ?? []);
     let announced = false;
     let spyVote = saved?.spyVote ?? null;
     let confirmedSpyVote = null;
@@ -122,6 +138,16 @@ export async function startApp({
     let renderedErrors = "";
     let showing = false;
     let renderedRound;
+    let renderedLocations = "";
+    let renderedVotes = "";
+    let renderedPresetNames = "";
+    let renderedLocationsCatalog = "";
+    const extraLocations = new Set(saved?.extraLocations ?? []);
+    let markedLocations = new Set(saved?.markedLocations ?? []);
+    let nextRosterUpdate = 0;
+    const savedPresets = load(storage, CUSTOM_PRESETS_KEY);
+    const localPresets = new Map((Array.isArray(savedPresets) ? savedPresets : []).filter(entry =>
+      Array.isArray(entry) && typeof entry[0] === "string" && validLocations(entry[1])));
     const seen = new Map();
     const acknowledgments = new Set();
     const link = await transport(seed, room, receive);
@@ -134,8 +160,9 @@ export async function startApp({
 
     function save() {
       storage.setItem(key, JSON.stringify({
-        name, seed, state, card, deal, spyVote, spyVotes: [...spyVotes],
-        election: election?.saved(), takeovers: [...takeovers],
+        name, seed, state, card, deal, spyVote, spyVotes: [...spyVotes], markedLocations: [...markedLocations],
+        election: election?.saved(), takeovers: [...takeovers], rosterUpdates: [...rosterUpdates],
+        enabledPresets: [...enabledPresets], extraLocations: [...extraLocations],
         snapshotSignature: latestSnapshot?.snapshot === state ? latestSnapshot.snapshotSignature : undefined,
       }));
     }
@@ -144,9 +171,8 @@ export async function startApp({
       const electorate = state?.electorate;
       if (!electorate) {
         election = null;
-      } else if (election?.electorate !== electorate
-          && JSON.stringify(election?.electorate.signature) !== JSON.stringify(electorate.signature)) {
-        election = verifyElectorate(room, electorate, state.term, state.host, link.verify)
+      } else if (electorateId(election?.electorate) !== electorateId(electorate)) {
+        election = verifyElectorate(room, electorate, state.term, state.host, link.verify, takeovers.get(state.term - 1), takeovers)
           ? makeElection(room, electorate, link, core.has_majority, savedElection) : null;
       }
     }
@@ -165,21 +191,36 @@ export async function startApp({
       return state?.players.filter(player => player.id === id || statusFor(player.id) !== "Away") ?? [];
     }
 
+    function nextHistoryTerm() {
+      if (!state) return 1;
+      for (let term = 1; term < state.term; term++) {
+        if (!takeovers.has(term)) return term;
+      }
+      return state.term;
+    }
+
+    function readyToDeal() {
+      return eligible().filter(player => player.id === id || (seen.get(player.id)?.term === state.term
+        && (state.term === 1 || seen.get(player.id)?.historyNext >= state.term)));
+    }
+
     function candidate() {
-      if (!election || !state || isHost() || statusFor(state.host) !== "Away") return null;
-      return eligible().map(player => player.id).sort()[0] ?? null;
+      if (!election || !state || isHost()
+          || (statusFor(state.host) !== "Away" && !state.kicked?.includes(state.host))) return null;
+      const voters = new Set(election.electorate.data[2].map(([peer]) => peer));
+      return eligible().filter(player => voters.has(player.id)).map(player => player.id).sort()[0] ?? null;
     }
 
     function canCastTakeover(nominee) {
       if (!nominee) return false;
       const previous = election.nomination();
       const latest = election.latestRank();
-      return !previous || statusFor(previous[1]) === "Away"
-        || (nominee === previous[1] && latest?.[1] === nominee && latest[0] > previous[0]);
+      return !previous || nominee !== previous[1]
+        || (latest && (latest[0] > previous[0] || (latest[0] === previous[0] && latest[1] > previous[1])));
     }
 
     function canAdmit() {
-      return isHost() && state.phase !== "playing" && !deal;
+      return isHost() && !kicked() && state.phase !== "playing" && !deal;
     }
 
     function render() {
@@ -191,10 +232,12 @@ export async function startApp({
       $("phase").textContent = playing ? "Round in play" : revealed ? "Round revealed" : "Lobby";
       $("status").textContent = kicked() ? "The host removed you from the room." : !state ? "Connecting to the room…"
         : !roster.some(player => player.id === id) ? "Waiting for a seat…"
+        : nextHistoryTerm() < state.term ? "Syncing room history…"
         : statusFor(state.host) === "Away" && !isHost() ? "Host is away" : "Room connected";
       $("notice").textContent = kicked() ? "" : deal && state?.phase !== "playing" && deal.round !== state?.round
         ? `Dealing roles · ${acknowledgments.size} of ${deal.roster.length} ready`
         : playing ? "Ask questions aloud. Try to identify the spy before time runs out."
+        : isHost() && eligible().length >= 3 && readyToDeal().length < 3 ? "Waiting for players to sync room history."
         : revealed ? "Deal again when everyone is ready."
         : roster.length < 3 ? "Invite at least three players to begin." : "Ready to deal.";
       const left = playing ? core.seconds_left(state.deadline, Date.now()) : 0;
@@ -202,6 +245,7 @@ export async function startApp({
       const currentCard = !kicked() && playing && card?.round === state.round;
       if (renderedRound !== state?.round) {
         renderedRound = state?.round;
+        $("round-locations").open = false;
         showing = false;
       }
       $("card").hidden = !currentCard;
@@ -210,6 +254,8 @@ export async function startApp({
       $("show-role").setAttribute("aria-expanded", String(showing));
       $("role").textContent = currentCard && showing
         ? card.location === null ? "You are the spy." : `Location · ${card.location}` : "";
+      $("character-role").hidden = !currentCard || !showing || !card.character;
+      $("character-role").textContent = currentCard && showing && card.character ? `Role · ${card.character}` : "";
       const voters = state?.voters ?? [];
       const duplicateNames = new Set(roster.map(player => player.name.toLowerCase())).size < roster.length;
       const names = new Map(roster.map((player, index) =>
@@ -248,8 +294,15 @@ export async function startApp({
           ? ` · Most votes: ${leaders[0]} (${highest})` : ` · Tie: ${leaders.join(", ")} (${highest} each)`;
       }
       $("result").textContent = result;
+      $("question-starter").hidden = !playing || !state.starter;
+      $("question-starter").textContent = playing && state.starter
+        ? `Roll ${state.starterRoll} · ${nameFor(state.starter)} asks the first question.` : "";
+      $("round-locations").hidden = !playing;
+      renderLocationReference(playing);
+      renderVoteBreakdown(revealed, nameFor);
+      renderSettings();
       $("start").hidden = !isHost() || playing;
-      $("start").disabled = eligible().length < 3 || Boolean(deal && deal.round !== state?.round);
+      $("start").disabled = readyToDeal().length < 3 || Boolean(deal && deal.round !== state?.round);
       $("cancel-deal").hidden = !isHost() || !deal || deal.round === state?.round;
       $("reveal").hidden = !isHost() || !playing || deal?.round !== state.round;
       $("stop").hidden = !isHost() || !playing;
@@ -301,6 +354,149 @@ export async function startApp({
       }
     }
 
+    function renderLocationReference(playing) {
+      const locations = playing ? state.roundLocations ?? DEFAULT_SETTINGS.locations : [];
+      const stamp = JSON.stringify([state?.round, locations]);
+      if (stamp === renderedLocations) return;
+      renderedLocations = stamp;
+      $("location-reference").replaceChildren(...locations.map(location => {
+        const row = document.createElement("li");
+        const label = document.createElement("label");
+        const check = document.createElement("input");
+        check.type = "checkbox";
+        check.checked = markedLocations.has(location);
+        check.onchange = () => {
+          if (check.checked) markedLocations.add(location);
+          else markedLocations.delete(location);
+          save();
+        };
+        const text = document.createElement("span");
+        text.textContent = location;
+        label.append(check, text);
+        row.append(label);
+        return row;
+      }));
+    }
+
+    function renderVoteBreakdown(revealed, nameFor) {
+      const ballots = revealed ? state.ballots ?? [] : [];
+      $("vote-breakdown").hidden = !ballots.length;
+      const voters = ballots.length ? state.voters : [];
+      const stamp = JSON.stringify([state?.round, ballots, state?.tally, voters.map(nameFor)]);
+      if (stamp === renderedVotes) return;
+      renderedVotes = stamp;
+      const tally = new Map((state?.tally ?? []).map(({ id, count }) => [id, count]));
+      const maximum = Math.max(1, ...tally.values());
+      $("vote-chart").replaceChildren(...voters.map(peer => {
+        const row = document.createElement("li");
+        const name = document.createElement("span");
+        name.textContent = nameFor(peer);
+        const bar = document.createElement("progress");
+        const count = tally.get(peer) ?? 0;
+        bar.max = maximum;
+        bar.value = count;
+        bar.setAttribute("aria-label", `${nameFor(peer)} received ${count} votes`);
+        const score = document.createElement("span");
+        score.textContent = String(count);
+        row.append(name, bar, score);
+        return row;
+      }));
+      $("vote-flow").replaceChildren(...ballots.map(([voter, suspect]) => {
+        const row = document.createElement("li");
+        row.textContent = `${nameFor(voter)} → ${nameFor(suspect)}${voter === state.spy ? " · Spy, excluded from tally" : ""}`;
+        return row;
+      }));
+    }
+
+    function settingsEditable() {
+      return isHost() && !kicked() && state.phase !== "playing" && !deal;
+    }
+
+    function presetChoices() {
+      const settings = state.settings ?? DEFAULT_SETTINGS;
+      const presets = new Map([...Object.entries(PRESETS), ...localPresets]);
+      if (!presets.has(settings.preset)) presets.set(settings.preset, settings.locations);
+      presets.set(CUSTOM, enabledPresets.get(CUSTOM) ?? settings.locations);
+      return presets;
+    }
+
+    function locationCatalog(presets) {
+      const names = new Map();
+      for (const [preset, locations] of presets) {
+        if (preset === CUSTOM) continue;
+        for (const location of locations) {
+          const key = location.toLowerCase();
+          if (!names.has(key)) names.set(key, { location, sources: [] });
+          names.get(key).sources.push(preset);
+        }
+      }
+      for (const location of [...extraLocations, ...presets.get(CUSTOM), ...(state.settings?.locations ?? [])]) {
+        if (!names.has(location.toLowerCase())) names.set(location.toLowerCase(), { location, sources: [] });
+      }
+      return [...names.values()];
+    }
+
+    function updateSettings(settings) {
+      if (!settingsEditable() || !validSettings(settings)) return false;
+      enabledPresets.set(settings.preset, settings.locations);
+      revise({ settings });
+      pulse();
+      return true;
+    }
+
+    function changeLocations(locations) {
+      const settings = state.settings ?? DEFAULT_SETTINGS;
+      if (!updateSettings({ ...settings, preset: CUSTOM, locations })) {
+        $("settings-status").textContent = "Keep 1–40 locations enabled.";
+        return false;
+      }
+      $("settings-status").textContent = "Custom locations updated.";
+      return true;
+    }
+
+    function renderSettings() {
+      $("host-options").hidden = !settingsEditable();
+      if (!settingsEditable()) return;
+      const settings = state.settings ?? DEFAULT_SETTINGS;
+      if (document.activeElement !== $("round-minutes")) $("round-minutes").value = settings.minutes;
+      $("character-roles").checked = settings.characterRoles ?? true;
+      const presets = presetChoices();
+      const names = JSON.stringify([...presets.keys()]);
+      if (names !== renderedPresetNames) {
+        renderedPresetNames = names;
+        $("location-preset").replaceChildren(...[...presets.keys()].map(preset => {
+          const option = document.createElement("option");
+          option.value = option.textContent = preset;
+          return option;
+        }));
+      }
+      $("location-preset").value = settings.preset;
+      const catalog = locationCatalog(presets);
+      const stamp = JSON.stringify(catalog);
+      if (stamp !== renderedLocationsCatalog) {
+        renderedLocationsCatalog = stamp;
+        $("location-options").replaceChildren(...catalog.map(({ location, sources }) => {
+          const label = document.createElement("label");
+          const check = document.createElement("input");
+          check.type = "checkbox";
+          check.value = location;
+          check.onchange = () => {
+            const enabled = (state.settings ?? DEFAULT_SETTINGS).locations;
+            const key = location.toLowerCase();
+            const without = enabled.filter(item => item.toLowerCase() !== key);
+            if (!changeLocations(check.checked ? [...without, location] : without)) check.checked = !check.checked;
+          };
+          label.append(check, sources.length ? `${location} · ${sources.join(", ")}` : location);
+          return label;
+        }));
+      }
+      const enabled = new Set(settings.locations.map(location => location.toLowerCase()));
+      for (const label of $("location-options").children) {
+        const check = label.children[0];
+        check.checked = enabled.has(check.value.toLowerCase());
+      }
+    }
+
     function revise(fields) {
       state = { ...state, ...fields, version: state.version + 1 };
       if (fields.players) {
@@ -333,6 +529,8 @@ export async function startApp({
       }
       const peers = new Set(state?.players.map(player => player.id) ?? []);
       const update = publicUpdate();
+      const rosters = [...rosterUpdates.values()];
+      const rosterUpdate = rosters.length ? rosters[nextRosterUpdate++ % rosters.length] : undefined;
       peers.add(anchor);
       peers.delete(id);
       for (const peer of peers) {
@@ -343,16 +541,19 @@ export async function startApp({
         }
         send(peer, {
           type: "presence", name, term: state?.term, version: state?.version,
-          signedSnapshot: Boolean(update.snapshotSignature),
+          signedSnapshot: Boolean(update.snapshotSignature), historyNext: nextHistoryTerm(),
+          historyProof: known?.historyNext !== known?.term ? takeovers.get(known?.historyNext) : undefined,
           election: election?.outgoing(),
           takeover: takeovers.get(known?.term),
+          rosterUpdate,
           ...(known?.term !== state?.term || known?.version !== state?.version || !known?.signedSnapshot ? update : {}),
           spyVote: peer === state?.host ? spyVote : undefined,
           confirmedSpyVote: isHost() && state.phase === "playing" && spyVotes.has(peer)
             ? { round: state.round, suspect: spyVotes.get(peer) } : undefined,
         });
         if (isHost() && deal?.roster.includes(peer) && !acknowledgments.has(peer)) {
-          send(peer, { type: "role", round: deal.round, location: deal.spy === peer ? null : deal.location });
+          send(peer, { type: "role", round: deal.round, location: deal.spy === peer ? null : deal.location,
+            character: deal.spy === peer ? undefined : deal.characters?.[peer] });
         }
       }
       render();
@@ -365,12 +566,14 @@ export async function startApp({
       } else if (incoming.term !== state.term || incoming.host !== state.host || incoming.version < state.version) {
         return;
       }
-      if (incoming.version === state?.version && latestSnapshot?.snapshot === state) return;
+      if (incoming.term === latestSnapshot?.snapshot.term
+          && incoming.version === latestSnapshot.snapshot.version) return;
       const signed = Array.isArray(signature) && link.verify(incoming.host, snapshotMessage(incoming), signature);
       if (!signed && (signature !== undefined || incoming.host !== peer || incoming.version === state?.version)) return;
-      if (incoming.version === state?.version && snapshotMessage(incoming) !== snapshotMessage(state)) return;
+      if (incoming.round !== state?.round) markedLocations.clear();
       latestSnapshot = signed ? { snapshot: incoming, snapshotSignature: signature } : null;
       state = incoming;
+      for (const update of rosterUpdates.values()) reconcileRoster(update);
       if (spyVote && (incoming.phase !== "playing" || spyVote.round !== incoming.round
           || !incoming.voters?.includes(spyVote.suspect))) spyVote = null;
       syncElection();
@@ -386,8 +589,11 @@ export async function startApp({
           || !deal.roster.every(peer => acknowledgments.has(peer))) return;
       spyVote = null;
       spyVotes.clear();
-      revise({ phase: "playing", round: deal.round, deadline: Date.now() + ROUND_MS,
-        voters: deal.roster, voteCount: 0, location: undefined, spy: undefined, tally: undefined });
+      markedLocations.clear();
+      const config = deal.settings ?? state.settings ?? DEFAULT_SETTINGS;
+      revise({ phase: "playing", round: deal.round, deadline: Date.now() + config.minutes * 60_000,
+        roundLocations: config.locations, starter: deal.starter, starterRoll: deal.starterRoll,
+        voters: deal.roster, voteCount: 0, location: undefined, spy: undefined, tally: undefined, ballots: undefined });
       pulse();
     }
 
@@ -395,24 +601,30 @@ export async function startApp({
       deal = card = spyVote = null;
       spyVotes.clear();
       acknowledgments.clear();
+      markedLocations.clear();
       return { phase: "lobby", round: undefined, deadline: undefined, voters: undefined,
-        voteCount: undefined, location: undefined, spy: undefined, tally: undefined };
+        voteCount: undefined, location: undefined, spy: undefined, tally: undefined, ballots: undefined,
+        roundLocations: undefined, starter: undefined, starterRoll: undefined };
     }
 
-    function revealRound(tally) {
+    function revealRound() {
       if (!isHost() || state.phase !== "playing" || deal?.round !== state.round) return;
       const { spy, location } = deal;
+      const ballots = [...spyVotes];
+      const tally = new Map();
+      for (const [voter, suspect] of ballots) {
+        if (voter !== spy) tally.set(suspect, (tally.get(suspect) ?? 0) + 1);
+      }
       deal = null;
-      revise({ phase: "revealed", spy, location, tally });
+      revise({ phase: "revealed", spy, location, ballots,
+        tally: [...tally].map(([id, count]) => ({ id, count })) });
       pulse();
     }
 
     function completeVoting() {
       const voters = state.voters;
       if (!voters?.length || !voters.every(peer => spyVotes.has(peer))) return;
-      const tally = new Map();
-      for (const suspect of spyVotes.values()) tally.set(suspect, (tally.get(suspect) ?? 0) + 1);
-      revealRound([...tally].map(([id, count]) => ({ id, count })));
+      revealRound();
     }
 
     function recordVote(peer, vote) {
@@ -438,6 +650,7 @@ export async function startApp({
           deal.roster = deal.roster.filter(voter => voter !== peer);
           if (spyVote?.suspect === peer) spyVote = null;
           Object.assign(update, { voters, voteCount: spyVotes.size });
+          if (state.starter === peer) Object.assign(update, { starter: undefined, starterRoll: undefined });
         } else {
           Object.assign(update, clearRound());
         }
@@ -450,19 +663,97 @@ export async function startApp({
       pulse();
     }
 
-    function applyTakeover(proof) {
-      if (!state || !verifyTakeover(room, proof, state.term, state.host, link.verify, core.has_majority)) return;
-      const [, , seats, excluded] = proof.electorate.data;
-      takeovers.set(state.term, proof);
-      state = {
-        term: state.term + 1, version: 1, host: proof.nominee,
-        players: seats.map(([id, name]) => ({ id, name })), kicked: excluded, ...clearRound(),
-      };
-      if (isHost()) {
-        state.electorate = createElectorate(room, state, link.sign);
-        state.version++;
+    function reconcileRoster(update) {
+      const proof = takeovers.get(update?.data?.[0]);
+      if (!proof || !update) return;
+      const [, , before] = proof.electorate.data;
+      const [, , after, excluded] = update.data;
+      const kicked = [...new Set([...(state.kicked ?? []), ...excluded])];
+      const players = state.players.filter(player => !kicked.includes(player.id));
+      for (const [peer, name] of after) {
+        if (players.length < 10 && !kicked.includes(peer) && !players.some(player => player.id === peer)
+            && !before.some(([previous]) => previous === peer)) players.push({ id: peer, name });
       }
+      const fields = { players, kicked };
+      const previous = state.electorate;
+      const priorAmendment = previous?.recovery?.amendment ?? previous?.amendment;
+      const immediateUpdate = update.data[0] === state.term - 1;
+      const newerAmendment = immediateUpdate && electorateRevision(update) > electorateRevision(priorAmendment);
+      if (kicked.includes(state.host) && (!immediateUpdate || previous?.recovery)) {
+        const predecessor = takeovers.get(state.term - 1);
+        if (predecessor) {
+          const base = previous?.recovery?.base ?? (Array.isArray(previous?.signature) ? previous : undefined);
+          const amendment = newerAmendment ? update : priorAmendment;
+          const updates = [...rosterUpdates.values()].filter(checkpoint => checkpoint.data[0] < state.term
+            && checkpoint.data[3].length > 0);
+          const recovery = recoverElectorate(predecessor, { base, amendment, updates });
+          if (electorateId(recovery) !== electorateId(previous)) fields.electorate = recovery;
+        }
+      } else if (newerAmendment && (previous?.signature === null || kicked.includes(state.host))) {
+        fields.electorate = successorElectorate(proof, update);
+      }
+      if (!fields.electorate && players.length === state.players.length
+          && kicked.length === (state.kicked?.length ?? 0)
+          && players.every((player, index) => player.id === state.players[index].id)) return;
+      if (state.voters?.some(peer => kicked.includes(peer))) Object.assign(fields, clearRound());
+      if (isHost() && !kicked.includes(id)) revise(fields);
+      else {
+        state = { ...state, ...fields };
+        syncElection();
+      }
+    }
+
+    function receiveRosterUpdate(update) {
+      const term = update?.data?.[0];
+      const proof = takeovers.get(term);
+      if (!proof || !update || electorateRevision(update) <= electorateRevision(proof.electorate)
+          || electorateRevision(update) <= electorateRevision(rosterUpdates.get(term))
+          || !verifyElectorate(room, update, term, proof.electorate.data[1], link.verify)) return;
+      rosterUpdates.set(term, update);
+      reconcileRoster(update);
+      save();
+    }
+
+    function rememberProof(term, proof) {
+      takeovers.set(term, proof);
+      const { amendment, recovery } = proof.electorate;
+      for (const update of [amendment, recovery?.amendment, ...(recovery?.updates ?? [])]) {
+        if (!update) continue;
+        const originalTerm = update.data[0];
+        if (electorateRevision(update) > electorateRevision(rosterUpdates.get(originalTerm))) {
+          rosterUpdates.set(originalTerm, update);
+        }
+      }
+    }
+
+    function receiveHistoryProof(proof) {
+      const term = nextHistoryTerm();
+      if (!state?.hostHistory || term >= state.term || proof.nominee !== state.hostHistory[term]
+          || !verifyTakeover(room, proof, term, state.hostHistory[term - 1], link.verify,
+            core.has_majority, takeovers.get(term - 1), takeovers)) return;
+      rememberProof(term, proof);
+      for (const update of rosterUpdates.values()) reconcileRoster(update);
       syncElection();
+      save();
+    }
+
+    function applyTakeover(proof) {
+      if (!state || !verifyTakeover(room, proof, state.term, state.host, link.verify, core.has_majority,
+        takeovers.get(state.term - 1), takeovers)) return;
+      const [, , seats, excluded] = proof.electorate.data;
+      const previous = state.electorate;
+      rememberProof(state.term, proof);
+      const previousHosts = state.hostHistory
+        ?? [...takeovers].sort(([a], [b]) => a - b).map(([, entry]) => entry.electorate.data[1]);
+      const hostHistory = [...previousHosts, proof.nominee];
+      state = {
+        term: state.term + 1, version: 1, host: proof.nominee, hostHistory,
+        players: seats.map(([id, name]) => ({ id, name })), kicked: excluded, settings: state.settings,
+        electorate: successorElectorate(proof), ...clearRound(),
+      };
+      syncElection();
+      receiveRosterUpdate(previous);
+      for (const update of rosterUpdates.values()) reconcileRoster(update);
       anchor = state.host;
       history.replaceState(null, "", inviteUrl(pageAddress, room, state.host));
       save();
@@ -480,10 +771,17 @@ export async function startApp({
     function receive(peer, message, path) {
       if (!announced || !message || !ID.test(peer) || peer === id || kicked()) return;
       if (message.type === "presence" && message.takeover) applyTakeover(message.takeover);
+      if (message.type === "presence" && message.rosterUpdate && state) receiveRosterUpdate(message.rosterUpdate);
+      if (kicked()) {
+        render();
+        return;
+      }
       if (state?.kicked?.includes(peer)) {
-        if (message.type === "presence" && (isHost() || takeovers.has(message.term))) {
+        const removal = [...rosterUpdates.values()].find(update => update.data[3].includes(peer));
+        if (message.type === "presence" && (isHost() || takeovers.has(message.term) || removal)) {
           send(peer, { type: "presence", term: state.term, takeover: takeovers.get(message.term),
-            ...publicUpdate() });
+            historyProof: takeovers.get(message.historyNext),
+            rosterUpdate: removal ?? rosterUpdates.get(state.term - 1), ...publicUpdate() });
         }
         return;
       }
@@ -492,12 +790,13 @@ export async function startApp({
       seen.set(peer, {
         ...seen.get(peer), at: Date.now(), path, reset: false,
         ...(message.type === "presence" ? {
-          term: message.term, version: message.version, signedSnapshot: message.signedSnapshot,
+          term: message.term, version: message.version, signedSnapshot: message.signedSnapshot, historyNext: message.historyNext,
         } : {}),
       });
       if (message.type === "presence") {
         if (known && message.term === state?.term) updateElection(peer, message.election);
         if (message.snapshot) acceptSnapshot(peer, message.snapshot, message.snapshotSignature);
+        if (message.historyProof) receiveHistoryProof(message.historyProof);
         if (peer === state?.host) confirmedSpyVote = message.confirmedSpyVote ?? null;
         if (known && message.spyVote) recordVote(peer, message.spyVote);
         const remoteName = typeof message.name === "string" ? message.name.trim().slice(0, 24) : "";
@@ -507,8 +806,9 @@ export async function startApp({
         }
       }
       if (message.type === "role" && peer === state?.host && ROOM.test(message.round)
-          && (message.location === null || LOCATIONS.includes(message.location))) {
-        card = { round: message.round, location: message.location };
+          && (message.location === null || locationLabel(message.location))) {
+        card = { round: message.round, location: message.location,
+          character: message.location !== null && locationLabel(message.character) ? message.character : undefined };
         save();
         send(peer, { type: "ready", round: message.round });
       }
@@ -531,6 +831,10 @@ export async function startApp({
       state.electorate = createElectorate(room, state, link.sign);
       state.version++;
     }
+    if (isHost() && state.term > 1 && !state.hostHistory && takeovers.size === state.term - 1) {
+      const hosts = [...takeovers].sort(([a], [b]) => a - b).map(([, proof]) => proof.electorate.data[1]);
+      state = { ...state, hostHistory: [...hosts, id], version: state.version + 1 };
+    }
     syncElection(saved?.election);
     try {
       save();
@@ -544,14 +848,84 @@ export async function startApp({
     $("room").hidden = false;
     announced = true;
 
+    $("location-preset").onchange = () => {
+      const settings = state.settings ?? DEFAULT_SETTINGS;
+      const preset = $("location-preset").value;
+      const locations = presetChoices().get(preset);
+      if (updateSettings({ ...settings, preset, locations })) $("settings-status").textContent = "";
+    };
+    function updateRoundTime() {
+      const settings = state.settings ?? DEFAULT_SETTINGS;
+      const minutes = Number($("round-minutes").value);
+      if (!updateSettings({ ...settings, minutes })) {
+        $("settings-status").textContent = "Enter a round time of 1–60 minutes.";
+        return;
+      }
+      $("settings-status").textContent = "";
+    }
+    $("round-minutes").onchange = updateRoundTime;
+    $("round-settings").onsubmit = event => {
+      event.preventDefault();
+      updateRoundTime();
+    };
+    $("character-roles").onchange = () => {
+      updateSettings({ ...(state.settings ?? DEFAULT_SETTINGS), characterRoles: $("character-roles").checked });
+    };
+    $("enable-all-locations").onclick = () => {
+      changeLocations(locationCatalog(presetChoices()).map(({ location }) => location));
+    };
+    $("add-location").onclick = () => {
+      if (!settingsEditable()) return;
+      const location = $("add-location-name").value.trim();
+      if (!locationLabel(location)) {
+        $("settings-status").textContent = "Enter a location between 1 and 48 characters.";
+        return;
+      }
+      const key = location.toLowerCase();
+      const catalogEntry = locationCatalog(presetChoices()).find(entry => entry.location.toLowerCase() === key);
+      const enabled = (state.settings ?? DEFAULT_SETTINGS).locations;
+      if (enabled.some(item => item.toLowerCase() === key)) {
+        $("settings-status").textContent = "That location is already enabled.";
+        return;
+      }
+      if (!catalogEntry) extraLocations.add(location);
+      if (changeLocations([...enabled, catalogEntry?.location ?? location])) $("add-location-name").value = "";
+      else if (!catalogEntry) extraLocations.delete(location);
+    };
+    $("save-preset").onclick = () => {
+      if (!settingsEditable()) return;
+      const preset = $("preset-name").value.trim();
+      const settings = { ...(state.settings ?? DEFAULT_SETTINGS), preset };
+      if (!validSettings(settings) || [CUSTOM, ...Object.keys(PRESETS)].some(name => name.toLowerCase() === preset.toLowerCase())) {
+        $("settings-status").textContent = "Enter a new preset name up to 24 characters.";
+        return;
+      }
+      localPresets.set(preset, settings.locations);
+      updateSettings(settings);
+      try {
+        storage.setItem(CUSTOM_PRESETS_KEY, JSON.stringify([...localPresets]));
+        $("settings-status").textContent = "Preset saved and selected.";
+      } catch {
+        $("settings-status").textContent = "Preset selected. The browser could not save it to your preset list.";
+      }
+    };
     $("start").onclick = () => {
-      const players = eligible();
-      if (!isHost() || state.phase === "playing" || players.length < 3) return;
+      const players = readyToDeal();
+      if (!settingsEditable() || players.length < 3) return;
       const spy = players[pick(core.spy_index, players.length)].id;
-      const location = LOCATIONS[pick(core.location_index, LOCATIONS.length)];
+      const settings = state.settings ?? DEFAULT_SETTINGS;
+      const location = settings.locations[pick(core.location_index, settings.locations.length)];
+      const starterIndex = pick(core.spy_index, players.length);
       const round = randomHex();
-      deal = { spy, location, round, roster: players.map(player => player.id) };
-      card = { round, location: spy === id ? null : location };
+      deal = { spy, location, round, roster: players.map(player => player.id), settings,
+        starter: players[starterIndex].id, starterRoll: starterIndex + 1 };
+      if (settings.characterRoles ?? true) {
+        const characters = characterPool(location);
+        deal.characters = Object.fromEntries(players.filter(player => player.id !== spy).map(player => [
+          player.id, characters.splice(pick(core.location_index, characters.length), 1)[0],
+        ]));
+      }
+      card = { round, location: spy === id ? null : location, character: deal.characters?.[id] };
       acknowledgments.clear();
       acknowledgments.add(id);
       save();

@@ -21,9 +21,15 @@
       <div class="panel">
         <div class="row"><h2 id="phase">Lobby</h2><output id="timer" aria-label="Time left"></output></div>
         <p id="notice"></p>
+        <p id="question-starter" hidden></p>
+        <details id="round-locations" hidden>
+          <summary>Possible locations</summary>
+          <ul id="location-reference"></ul>
+        </details>
         <div id="card" hidden>
-          <button id="show-role" type="button" aria-controls="role" aria-expanded="false">Show my role</button>
+          <button id="show-role" type="button" aria-controls="role character-role" aria-expanded="false">Show my role</button>
           <p id="role" hidden></p>
+          <p id="character-role" hidden></p>
         </div>
         <form id="spy-ballot" hidden>
           <label for="suspect">Who is the spy?</label>
@@ -32,6 +38,11 @@
         </form>
         <p id="vote-progress" role="status" hidden></p>
         <p id="result" hidden></p>
+        <section id="vote-breakdown" aria-labelledby="vote-chart-title" hidden>
+          <h3 id="vote-chart-title">Vote breakdown</h3>
+          <ul id="vote-chart"></ul>
+          <ul id="vote-flow" aria-label="Who voted for whom"></ul>
+        </section>
         <div class="actions">
           <button id="start" hidden>Deal roles</button>
           <button id="cancel-deal" class="secondary" hidden>Cancel deal</button>
@@ -40,6 +51,32 @@
           <button id="takeover" hidden></button>
         </div>
       </div>
+      <details id="host-options" class="panel" hidden>
+        <summary>Host options</summary>
+        <form id="round-settings">
+          <label for="round-minutes">Round time in minutes</label>
+          <input id="round-minutes" type="number" min="1" max="60" step="1" required>
+          <label for="location-preset">Location preset</label>
+          <select id="location-preset"></select>
+          <label><input id="character-roles" type="checkbox"> Deal character roles</label>
+          <fieldset>
+            <legend>Enabled locations</legend>
+            <div id="location-options"></div>
+            <button id="enable-all-locations" type="button" class="secondary">Enable all</button>
+          </fieldset>
+          <label for="add-location-name">New location</label>
+          <div class="row">
+            <input id="add-location-name" maxlength="48">
+            <button id="add-location" type="button" class="secondary">Add location</button>
+          </div>
+          <label for="preset-name">Save current locations as a preset</label>
+          <div class="row">
+            <input id="preset-name" maxlength="24">
+            <button id="save-preset" type="button" class="secondary">Save preset</button>
+          </div>
+        </form>
+        <p id="settings-status" role="status"></p>
+      </details>
       <section class="panel">
         <div class="row"><h2>Players</h2><button id="copy" class="secondary">Copy invite</button></div>
         <label for="invite">Room invite</label>

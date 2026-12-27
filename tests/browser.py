@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["selenium>=4.27,<5"]
 # ///
-"""Exercise the deployed static app with three independent Chrome profiles."""
+"""Exercise the deployed static app with independent Chrome profiles."""
 
 import argparse
 from contextlib import ExitStack
@@ -12,10 +12,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic
+from urllib.parse import parse_qs, urlsplit
 
 from selenium import webdriver
 from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import Select, WebDriverWait
 
 
@@ -48,21 +50,21 @@ def join(browser, url, name):
     until(browser, lambda driver: element(driver, "room").is_displayed())
 
 
-def player_rows(browser):
-    return element(browser, "players").find_elements(By.TAG_NAME, "li")
-
-
 def roster(browser):
-    return [
-        (row.find_element(By.CSS_SELECTOR, ":scope > span").text,
-         row.find_element(By.CSS_SELECTOR, ".player-tools span").text)
-        for row in player_rows(browser)
-    ]
+    # Capture the labels and paths together, even when presence refreshes the rows.
+    rows = browser.execute_script("""
+        return Array.from(document.querySelectorAll("#players > li"), row => [
+            row.querySelector(":scope > span").innerText.trim(),
+            row.querySelector(".player-tools span").innerText.trim(),
+        ]);
+    """)
+    return [tuple(row) for row in rows]
 
 
 def connection_details(browser):
-    rows = element(browser, "connection-errors").find_elements(By.TAG_NAME, "li")
-    return " | ".join(row.get_property("textContent") for row in rows)
+    return browser.execute_script("""
+        return Array.from(document.querySelectorAll("#connection-errors > li"), row => row.textContent).join(" | ");
+    """)
 
 
 def cast_vote(browser, suspect):
@@ -81,6 +83,73 @@ def role(browser):
     return element(browser, "role").text
 
 
+def location_check(host, location):
+    return element(host, "location-options").find_element(By.CSS_SELECTOR, f'input[value="{location}"]')
+
+
+def configure_round(host):
+    element(host, "host-options").find_element(By.TAG_NAME, "summary").click()
+    presets = Select(element(host, "location-preset"))
+    assert {option.text for option in presets.options} == {"SpyFall", "SpyFall2", "Custom"}
+    presets.select_by_visible_text("SpyFall2")
+    stock_location = location_check(host, "Book fair")
+    assert stock_location.is_selected()
+    stock_location.click()
+    assert not stock_location.is_selected()
+    assert Select(element(host, "location-preset")).first_selected_option.text == "Custom"
+
+    duration = element(host, "round-minutes")
+    duration.clear()
+    duration.send_keys("4", Keys.TAB)
+    expected = ["Aquarium", "Book fair", "Neighborhood café"]
+    element(host, "add-location-name").send_keys(expected[-1])
+    element(host, "add-location").click()
+    for location in expected[:2]:
+        if not location_check(host, location).is_selected():
+            location_check(host, location).click()
+    active = [
+        checkbox.get_property("value")
+        for checkbox in element(host, "location-options").find_elements(By.CSS_SELECTOR, "input:checked")
+    ]
+    for location in active:
+        if location not in expected:
+            location_check(host, location).click()
+
+    element(host, "preset-name").send_keys("Test locations")
+    element(host, "save-preset").click()
+    select = Select(element(host, "location-preset"))
+    assert select.first_selected_option.text == "Test locations"
+    select.select_by_visible_text("SpyFall2")
+    assert location_check(host, "Book fair").is_selected()
+    select.select_by_visible_text("Test locations")
+    assert all(location_check(host, location).is_selected() for location in expected)
+    assert element(host, "character-roles").is_selected()
+    return expected
+
+
+def check_round_reference(browsers, expected):
+    starter_lines = [element(browser, "question-starter").text for browser in browsers]
+    assert len(set(starter_lines)) == 1, starter_lines
+    assert starter_lines[0].startswith("Roll ") and starter_lines[0].endswith("asks the first question.")
+    for browser in browsers:
+        minutes, seconds = map(int, element(browser, "timer").text.split(":"))
+        assert 0 < minutes * 60 + seconds <= 240
+        details = element(browser, "round-locations")
+        assert not details.get_property("open")
+        details.find_element(By.TAG_NAME, "summary").click()
+        labels = details.find_elements(By.TAG_NAME, "label")
+        assert [label.text for label in labels] == expected
+
+    first_checkbox = element(browsers[0], "location-reference").find_element(By.TAG_NAME, "input")
+    first_checkbox.send_keys(Keys.SPACE)
+    assert first_checkbox.is_selected()
+    # Wait through a room presence pulse while the checkbox has keyboard focus.
+    browsers[0].execute_async_script("const done = arguments[0]; setTimeout(done, 1700);")
+    assert browsers[0].switch_to.active_element == first_checkbox
+    for browser in browsers[1:]:
+        assert not element(browser, "location-reference").find_element(By.TAG_NAME, "input").is_selected()
+
+
 def run(url, headed, require_direct):
     with TemporaryDirectory(prefix="spyfall-selenium-") as directory, ExitStack() as cleanup:
         def player(name):
@@ -94,6 +163,9 @@ def run(url, headed, require_direct):
 
         join(host, url, "Alex")
         invite = element(host, "invite").get_property("value")
+        page, shared = urlsplit(host.current_url), urlsplit(invite)
+        assert (shared.scheme, shared.netloc, shared.path) == (page.scheme, page.netloc, page.path)
+        assert set(parse_qs(shared.fragment)) == {"room", "host"}
         join(left, invite, "Blair")
         join(right, invite, "Casey")
 
@@ -127,11 +199,21 @@ def run(url, headed, require_direct):
             print(f"PASS: direct host link to {', '.join(direct_peers)} "
                   f"({elapsed:.1f}s after the initial roster check)", flush=True)
 
+        expected_locations = configure_round(host)
+        assert not element(left, "host-options").is_displayed()
+        assert not element(right, "host-options").is_displayed()
         deal_round(host, (host, left, right))
+        check_round_reference((host, left, right), expected_locations)
         roles = [role(browser) for browser in (host, left, right)]
         assert roles.count("You are the spy.") == 1, roles
         location_cards = [card for card in roles if card.startswith("Location · ")]
         assert len(location_cards) == 2 and len(set(location_cards)) == 1, roles
+        assert location_cards[0].removeprefix("Location · ") in expected_locations
+        characters = [element(browser, "character-role").text for browser in (host, left, right)]
+        assert characters[roles.index("You are the spy.")] == ""
+        non_spy_characters = {character for character in characters if character}
+        assert len(non_spy_characters) == 2 and all(role.startswith("Role · ") for role in non_spy_characters)
+        print("PASS: invite URL, host settings, saved presets, round timer, first question and private locations")
 
         host.quit()
         for guest in (left, right):
@@ -145,6 +227,7 @@ def run(url, headed, require_direct):
         host.get(invite)
         until(host, lambda driver: element(driver, "show-role").is_displayed())
         assert role(host) == roles[0]
+        assert element(host, "character-role").text == characters[0]
         for guest in (left, right):
             until(guest, lambda driver: any(name.startswith("Alex") and path in ("Direct", "Relay")
                                            for name, path in roster(driver)))
@@ -161,8 +244,24 @@ def run(url, headed, require_direct):
             until(browser, lambda driver: element(driver, "result").is_displayed())
             result = element(browser, "result").text
             assert result.startswith(f"{spy_name} was the spy.")
-            assert result.endswith("Most votes: Blair (2)"), result
+            if spy_name == "Casey":
+                assert result.endswith("Most votes: Blair (2)"), result
+            else:
+                assert "Tie:" in result and result.endswith("(1 each)"), result
+            vote_rows = element(browser, "vote-flow").find_elements(By.TAG_NAME, "li")
+            assert len(vote_rows) == 3
+            assert sum("excluded from tally" in row.text for row in vote_rows) == 1
         print("PASS: private roles, host disconnect, continuing timer, rejoin and automatic vote reveal")
+
+        late = player("late")
+        join(late, invite, "Late arrival")
+        until(late, lambda driver: ("Late arrival", "This device") in roster(driver))
+        assert element(late, "phase").text == "Round revealed"
+        host.find_element(By.CSS_SELECTOR, 'button[aria-label="Kick Late arrival"]').click()
+        host.switch_to.alert.accept()
+        until(late, lambda driver: "removed you" in element(driver, "status").text)
+        until(host, lambda driver: len(roster(driver)) == 3)
+        print("PASS: a new player can join between rounds")
 
         deal_round(host, (host, left, right))
         cast_vote(left, "Alex")

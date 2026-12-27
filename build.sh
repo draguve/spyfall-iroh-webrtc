@@ -25,7 +25,8 @@ if [ "${1:-}" != "--core-only" ]; then
     export AR_wasm32_unknown_unknown="$(dirname "$wasm_cc")/llvm-ar"
   fi
 
-  cargo build --locked --manifest-path net/Cargo.toml --target wasm32-unknown-unknown --release
+  transport_override=$(python3 net/prepare-transport.py)
+  cargo build --locked --config "$transport_override" --manifest-path net/Cargo.toml --target wasm32-unknown-unknown --release
   wasm-bindgen --target web --out-dir web/pkg \
     net/target/wasm32-unknown-unknown/release/spyfall_net.wasm
 fi
