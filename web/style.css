@@ -34,6 +34,9 @@ li > span { overflow-wrap: anywhere; }
 #vote-progress { margin-block: .75rem; }
 li .player-tools { display: flex; align-items: center; gap: .65rem; }
 li .kick { color: #6f2b22; border-color: #a17068; }
-#connection-details { margin-top: .75rem; overflow-wrap: anywhere; }
-#connection-details summary { cursor: pointer; }
+#share-address, #connection-details { margin-top: .75rem; overflow-wrap: anywhere; }
+#share-address summary, #connection-details summary { cursor: pointer; }
 #connection-info { margin-top: .5rem; }
+
+#share-address-form { padding: 0; border: 0; margin: 0; }
+#share-address-status:not(:empty) { margin-top: .5rem; }

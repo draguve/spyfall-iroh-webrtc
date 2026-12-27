@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync, sign, verify } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { startApp } from "../web/app.js";
 
@@ -9,8 +10,10 @@ const rules = instance.exports;
 const html = await readFile(new URL("../web/index.html", import.meta.url), "utf8");
 const players = new Map();
 const aliases = new Map();
+const signingKeys = new Map();
 const messages = [];
 const blocked = new Set();
+const cutLinks = new Set();
 const realNow = Date.now;
 let clock = 1_000_000;
 let lastId = 0;
@@ -27,8 +30,8 @@ function node() {
 }
 
 function browserAt(address) {
-  const nodes = Object.fromEntries(Array.from(html.matchAll(/id="([^"]+)"/g),
-    match => [match[1], node()]));
+  const nodes = Object.fromEntries(Array.from(html.matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g),
+    ([tag, id]) => [id, { ...node(), hidden: /\bhidden\b/.test(tag) }]));
   const browser = {
     document: {
       getElementById: id => nodes[id],
@@ -49,13 +52,19 @@ function transport(seed, room, receive) {
   if (!aliases.has(key)) aliases.set(key, `player${String(++lastId).padStart(2, "0")}`);
   const id = aliases.get(key);
   players.set(id, { receive, room });
+  if (!signingKeys.has(id)) signingKeys.set(id, generateKeyPairSync("ed25519"));
   return {
     id,
     send(peer, message) {
-      if (blocked.has(id) || blocked.has(peer) || players.get(peer)?.room !== room) return;
+      if (blocked.has(id) || blocked.has(peer) || cutLinks.has([id, peer].sort().join(":"))
+          || players.get(peer)?.room !== room) return;
       messages.push({ id, peer, message: structuredClone(message) });
     },
     reset() {},
+    async close() { players.delete(id); },
+    sign: message => [...sign(null, Buffer.from(message), signingKeys.get(id).privateKey)],
+    verify: (peer, message, signature) => signingKeys.has(peer)
+      && verify(null, Buffer.from(message), signingKeys.get(peer).publicKey, Buffer.from(signature)),
   };
 }
 
@@ -74,13 +83,19 @@ function pulse(tabs, advances = 1) {
   }
 }
 
-async function open(address, name, existingStorage) {
+async function open(address, name, existingStorage, rejectWrite = false) {
   const tab = browserAt(address);
   const values = existingStorage ?? new Map();
   tab.values = values;
   await startApp({
     browser: tab.browser, rules, transport,
-    storage: { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) },
+    storage: {
+      getItem: key => values.get(key) ?? null,
+      setItem(key, value) {
+        if (rejectWrite) throw new DOMException("Storage full", "QuotaExceededError");
+        values.set(key, value);
+      },
+    },
   });
   if (name) {
     tab.nodes.name.value = name;
@@ -251,6 +266,142 @@ try {
   assert(active.every(tab => tab.nodes.phase.textContent === "Round revealed"));
   assert.match(nextHost.nodes.result.textContent, /Most votes: Hale \(3\)/);
 
+  const originalHost = await open("https://example.test/", "Original host");
+  const electionInvite = originalHost.nodes.invite.value;
+  const nominees = [];
+  for (const name of ["First nominee", "Replacement", "Third guest", "Fourth guest"]) {
+    nominees.push(await open(electionInvite, name));
+  }
+  const [first, replacement, third, fourth] = nominees;
+  pulse([originalHost, ...nominees], 6);
+  const oldHostId = seat(originalHost);
+  blocked.add(oldHostId);
+  pulse(nominees, 6);
+  third.nodes.takeover.onclick();
+  pulse(nominees, 2);
+  assert.equal(third.nodes.takeover.disabled, true);
+  assert.match(third.nodes.takeover.textContent, /Waiting/);
+
+  const firstId = seat(first);
+  blocked.add(firstId);
+  const threeGuests = [replacement, third, fourth];
+  pulse(threeGuests, 6);
+  assert.equal(third.nodes.takeover.disabled, false, "A vote for an away nominee can be revised");
+  assert.match(third.nodes.takeover.textContent, /Replacement/);
+  for (const tab of threeGuests) tab.nodes.takeover.onclick();
+  pulse(threeGuests, 8);
+  assert(threeGuests.every(tab => roster(tab)[2][0] === "Replacement · Host"));
+
+  blocked.delete(firstId);
+  pulse(nominees, 5);
+  assert.equal(roster(first)[2][0], "Replacement · Host");
+  blocked.add(seat(replacement));
+  const secondElectorate = [first, third, fourth];
+  pulse(secondElectorate, 6);
+  for (const tab of secondElectorate) tab.nodes.takeover.onclick();
+  pulse(secondElectorate, 8);
+  assert(secondElectorate.every(tab => roster(tab)[1][0] === "First nominee · Host"));
+
+  blocked.delete(oldHostId);
+  const recovered = await open(electionInvite, undefined, originalHost.values);
+  pulse([...secondElectorate, recovered], 12);
+  assert.equal(roster(recovered)[1][0], "First nominee · Host");
+  assert.equal(recovered.nodes.start.hidden, true, "The old host must step down");
+  assert.equal(JSON.parse([...recovered.values.values()][0]).state.term, 3);
+
+  const late = await open(lobby, "Late arrival");
+  pulse([...remaining, late], 6);
+  assert(roster(dealer).some(row => row[0] === "Late arrival"));
+  assert.equal(late.nodes.phase.textContent, "Round revealed");
+
+  const duplicate = await open(lobby, "Dana");
+  pulse([...remaining, late, duplicate], 6);
+  dealer.nodes.start.onclick();
+  pulse([...remaining, late, duplicate], 5);
+  const options = dealer.nodes.suspect.children.slice(1);
+  const matching = options.filter(option => option.textContent.endsWith(". Dana"));
+  assert.equal(matching.length, 2);
+  assert.equal(new Set(matching.map(option => option.textContent)).size, 2);
+  assert.deepEqual(matching.map(option => option.value), [seat(dealer), seat(duplicate)]);
+
+  const originalError = console.error;
+  const reports = [];
+  console.error = error => reports.push(error);
+  try {
+    const full = await open(lobby, "Storage full", new Map(), true);
+    assert.equal(full.nodes.entry.hidden, false);
+    assert.equal(full.nodes.enter.disabled, false);
+    assert.equal(full.nodes.room.hidden, true);
+    assert.match(full.nodes.status.textContent, /could not be saved.*storage/i);
+    assert.equal(reports[0]?.cause?.name, "QuotaExceededError");
+  } finally {
+    console.error = originalError;
+  }
+
+  const syncHost = await open("https://example.test/", "Ritwik");
+  const syncInvite = syncHost.nodes.invite.value;
+  const bridge = await open(syncInvite, "Batman");
+  const phone = await open(syncInvite, "Pphone");
+  const syncTabs = [syncHost, bridge, phone];
+  pulse(syncTabs, 4);
+  syncHost.nodes.start.onclick();
+  pulse(syncTabs, 4);
+  assert(syncTabs.every(tab => tab.nodes.phase.textContent === "Round in play"));
+  const phoneHostPath = [seat(syncHost), seat(phone)].sort().join(":");
+  cutLinks.add(phoneHostPath);
+  vote(phone, seat(syncHost));
+  pulse(syncTabs, 2);
+  assert.match(phone.nodes["vote-progress"].textContent, /Waiting for the host to confirm/);
+  assert.match(syncHost.nodes["vote-progress"].textContent, /^0 of 3 voted/);
+  const readState = tab => JSON.parse([...tab.values.values()][0]);
+
+  const forged = readState(bridge);
+  forged.state.version++;
+  forged.state.deadline += 60_000;
+  players.get(seat(phone)).receive(seat(bridge), {
+    type: "presence", term: forged.state.term, snapshot: forged.state, snapshotSignature: forged.snapshotSignature,
+  }, "Direct");
+  assert.notEqual(readState(phone).state.deadline, forged.state.deadline,
+    "A connected player may only forward state the host signed");
+
+  syncHost.nodes.reveal.onclick();
+  pulse(syncTabs, 7);
+  assert.equal(roster(phone)[0][1], "Away");
+  assert.equal(roster(phone)[1][1], "Direct");
+  assert.equal(phone.nodes.phase.textContent, "Round revealed");
+  assert.equal(phone.nodes.result.textContent, syncHost.nodes.result.textContent);
+  assert.equal(readState(phone).state.version, readState(syncHost).state.version);
+  console.log("PASS: phone catches up through another player without a host link and rejects forged updates");
+
+  const pages = await open("https://example.github.io/Spyfall/", "Pages host");
+  const pagesInvite = new URL(pages.nodes.invite.value);
+  assert.equal(pagesInvite.origin, "https://example.github.io");
+  assert.equal(pagesInvite.pathname, "/Spyfall/");
+  assert.equal(new URLSearchParams(pagesInvite.hash.slice(1)).get("host"), seat(pages));
+
+  let local = await open("http://localhost:8000/", "Local host");
+  const localInvite = new URL(local.nodes.invite.value);
+  assert.match(local.nodes["share-address-status"].textContent, /only works on this device/);
+  local.nodes["share-url"].value = "http://192.168.1.9:8000/Spyfall/#old";
+  local.nodes["share-address-form"].onsubmit({ preventDefault() {} });
+  const lanInvite = new URL(local.nodes.invite.value);
+  assert.equal(lanInvite.origin, "http://192.168.1.9:8000");
+  assert.equal(lanInvite.pathname, "/Spyfall/");
+  assert.equal(lanInvite.hash, localInvite.hash);
+  assert.equal(local.browser.location.origin, localInvite.origin, "Invite override must not move the host tab");
+
+  local = await open(local.browser.location.href, undefined, local.values);
+  assert.equal(local.nodes.invite.value, lanInvite.href);
+  local.nodes["share-url"].value = "javascript:alert(1)";
+  local.nodes["share-address-form"].onsubmit({ preventDefault() {} });
+  assert.equal(local.nodes.invite.value, lanInvite.href);
+  assert.match(local.nodes["share-address-status"].textContent, /full game URL/);
+  local.nodes["share-url"].value = "";
+  local.nodes["share-address-form"].onsubmit({ preventDefault() {} });
+  assert.equal(local.nodes.invite.value, localInvite.href);
+  console.log("PASS: GitHub Pages path, LAN invite override, persistence and reset");
+
+  console.log("PASS: takeover recast, two missed elections, late admission, duplicate names and full storage");
   console.log("PASS: roles, host loss and takeover, vote ties and auto-reveal, offline kick and denied rejoin, stop and redeal");
 } finally {
   Date.now = realNow;

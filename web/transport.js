@@ -1,19 +1,26 @@
 const MAX_FRAME = 32_768;
+const FALLBACK_WAIT_MS = 1_500;
 const FIRST_RELAY_RETRY_MS = 3_000;
 const DIRECT_RETRY_MS = 30_000;
 const encoder = new TextEncoder();
 
 export async function openIroh(seed, room, onMessage) {
-  const { default: init, start_node } = await import("./pkg/spyfall_net.js");
+  const { default: init, start_node, verify_signature } = await import("./pkg/spyfall_net.js");
   await init();
   const node = await start_node(Uint8Array.from(seed));
-  return attachTransport(node, room, onMessage);
+  return {
+    ...attachTransport(node, room, onMessage),
+    sign: message => Array.from(node.sign(encoder.encode(message))),
+    verify: (peer, message, signature) => verify_signature(peer, encoder.encode(message), Uint8Array.from(signature)),
+    close: () => node.close(),
+  };
 }
 
 export function attachTransport(node, room, onMessage) {
   const id = node.id();
   const links = new Map();
-  const dialing = new Set();
+  const directDials = new Map();
+  const relayDials = new Set();
   const retryAt = new Map();
   const directErrors = new Map();
 
@@ -120,25 +127,31 @@ export function attachTransport(node, room, onMessage) {
     }
   }
 
-  async function connect(peer) {
-    if (dialing.has(peer) || peer === id) return;
-    dialing.add(peer);
+  async function connectRelay(peer) {
+    if (links.has(peer) || relayDials.has(peer)) return;
+    relayDials.add(peer);
     try {
-      if (Date.now() >= (retryAt.get(peer) ?? 0)) {
-        retryAt.set(peer, Date.now() + DIRECT_RETRY_MS);
-        try {
-          await dial(peer, "Direct");
-          return;
-        } catch (error) {
-          directErrors.set(peer, String(error?.message ?? error));
-          console.debug("Spyfall direct connection failed; using iroh relay", error);
-        }
-      }
-      if (!links.has(peer)) await dial(peer, "Relay");
+      await dial(peer, "Relay");
     } catch (error) {
-      console.debug("Spyfall could not dial peer", error);
+      console.debug("Spyfall could not dial peer through the relay", error);
     } finally {
-      dialing.delete(peer);
+      relayDials.delete(peer);
+    }
+  }
+
+  async function connectDirect(peer) {
+    const started = Date.now();
+    if (directDials.has(peer) || started < (retryAt.get(peer) ?? 0)) return;
+    directDials.set(peer, started);
+    retryAt.set(peer, started + DIRECT_RETRY_MS);
+    try {
+      await dial(peer, "Direct");
+    } catch (error) {
+      directErrors.set(peer, String(error?.message ?? error));
+      console.debug("Spyfall direct connection failed; using iroh relay", error);
+      void connectRelay(peer);
+    } finally {
+      directDials.delete(peer);
     }
   }
 
@@ -147,10 +160,15 @@ export function attachTransport(node, room, onMessage) {
   return {
     id,
     send(peer, message) {
+      if (peer === id) return;
       const link = links.get(peer);
-      if (link) write(link, { room, message });
-      if (!link || (link.path === "Relay" && id < peer && Date.now() >= retryAt.get(peer))) {
-        void connect(peer);
+      if (link) {
+        write(link, { room, message });
+        if (link.path === "Relay" && id < peer) void connectDirect(peer);
+      } else {
+        void connectDirect(peer);
+        const started = directDials.get(peer);
+        if (started === undefined || Date.now() - started >= FALLBACK_WAIT_MS) void connectRelay(peer);
       }
     },
     detail(peer) {

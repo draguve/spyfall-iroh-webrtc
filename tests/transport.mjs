@@ -117,6 +117,32 @@ try {
   from.send("B", "still direct");
   await flush();
   assert.deepEqual(received.at(-1), ["A", "still direct", "Direct"]);
+  const originalNode = node("C");
+  let finishDirect;
+  const delayedNode = {
+    ...originalNode,
+    connect(peer, relay) {
+      if (relay) return originalNode.connect(peer, true);
+      return new Promise(resolve => { finishDirect = () => resolve(originalNode.connect(peer, false)); });
+    },
+  };
+  const delayed = attachTransport(delayedNode, room, () => {});
+  attachTransport(node("D"), room, (peer, message, path) => received.push([peer, message, path]));
+  delayed.send("D", "start slow direct connection");
+  await flush();
+  clock += 1_500;
+  delayed.send("D", "give the relay a chance");
+  await flush();
+  delayed.send("D", "update while direct is pending");
+  await flush();
+  assert.deepEqual(received.at(-1), ["C", "update while direct is pending", "Relay"]);
+  finishDirect();
+  await flush();
+  delayed.send("D", "update over direct");
+  await flush();
+  assert.deepEqual(received.at(-1), ["C", "update over direct", "Direct"]);
+  console.log("PASS: a pending direct dial does not block the relay");
+
   console.log("PASS: bootstrap failure, early direct retry, cooldown, live upgrade and direct precedence");
 } finally {
   Date.now = realNow;

@@ -1,4 +1,5 @@
 import { openIroh } from "./transport.js";
+import { createElectorate, makeElection, verifyElectorate, verifyTakeover } from "./takeover.js";
 
 const LOCATIONS = [
   "Aquarium", "Botanical garden", "Train station", "Mountain lodge",
@@ -11,13 +12,32 @@ const AWAY_MS = 7000;
 const ID = /^[a-zA-Z0-9]{8,128}$/;
 const ROOM = /^[0-9a-f]{32}$/;
 
+class RoomStorageError extends Error {}
+
 function randomHex() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte =>
     byte.toString(16).padStart(2, "0")).join("");
 }
 
-function inviteUrl(location, room, host) {
-  const url = new URL(location.href);
+function shareAddress(value) {
+  try {
+    const url = new URL(value);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return null;
+    url.hash = "";
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+function localOnly(url) {
+  const host = url.hostname;
+  return host === "localhost" || host.endsWith(".localhost") || /^127(?:\.\d{1,3}){3}$/.test(host)
+    || ["[::1]", "[::]", "0.0.0.0"].includes(host);
+}
+
+function inviteUrl(base, room, host) {
+  const url = new URL(base.href);
   url.hash = new URLSearchParams({ room, host });
   return url.href;
 }
@@ -67,6 +87,9 @@ export async function startApp({
 } = {}) {
   const { document, history, location, navigator } = browser;
   const $ = id => document.getElementById(id);
+  const pageAddress = shareAddress(location.href);
+  const shareUrlKey = `spyfall:share-url:${location.pathname}`;
+  let shareBase = shareAddress(load(storage, shareUrlKey)) ?? pageAddress;
   const params = new URLSearchParams(location.hash.slice(1));
   const hasInvite = ROOM.test(params.get("room") ?? "") && ID.test(params.get("host") ?? "");
   const initialRoom = hasInvite ? params.get("room") : null;
@@ -84,10 +107,15 @@ export async function startApp({
     const seed = saved?.seed ?? Array.from(crypto.getRandomValues(new Uint8Array(32)));
     const key = "spyfall:" + room;
     let state = saved?.state ?? null;
+    let latestSnapshot = saved?.snapshotSignature && state
+      ? { snapshot: state, snapshotSignature: saved.snapshotSignature } : null;
     let card = saved?.card ?? null;
     let deal = saved?.deal ?? null;
-    let ballot = saved?.ballot ?? null;
+    let election = null;
+    const takeovers = new Map(saved?.takeovers ?? []);
+    let announced = false;
     let spyVote = saved?.spyVote ?? null;
+    let confirmedSpyVote = null;
     let spyVotes = new Map(saved?.spyVotes ?? []);
     let renderedVoters = "";
     let renderedRoster = "";
@@ -95,7 +123,6 @@ export async function startApp({
     let showing = false;
     let renderedRound;
     const seen = new Map();
-    const votes = new Map();
     const acknowledgments = new Set();
     const link = await transport(seed, room, receive);
     const id = link.id;
@@ -106,7 +133,22 @@ export async function startApp({
     anchor ??= id;
 
     function save() {
-      storage.setItem(key, JSON.stringify({ name, seed, state, card, deal, ballot, spyVote, spyVotes: [...spyVotes] }));
+      storage.setItem(key, JSON.stringify({
+        name, seed, state, card, deal, spyVote, spyVotes: [...spyVotes],
+        election: election?.saved(), takeovers: [...takeovers],
+        snapshotSignature: latestSnapshot?.snapshot === state ? latestSnapshot.snapshotSignature : undefined,
+      }));
+    }
+
+    function syncElection(savedElection) {
+      const electorate = state?.electorate;
+      if (!electorate) {
+        election = null;
+      } else if (election?.electorate !== electorate
+          && JSON.stringify(election?.electorate.signature) !== JSON.stringify(electorate.signature)) {
+        election = verifyElectorate(room, electorate, state.term, state.host, link.verify)
+          ? makeElection(room, electorate, link, core.has_majority, savedElection) : null;
+      }
     }
 
     function statusFor(peer) {
@@ -124,8 +166,20 @@ export async function startApp({
     }
 
     function candidate() {
-      if (!state || isHost() || statusFor(state.host) !== "Away") return null;
+      if (!election || !state || isHost() || statusFor(state.host) !== "Away") return null;
       return eligible().map(player => player.id).sort()[0] ?? null;
+    }
+
+    function canCastTakeover(nominee) {
+      if (!nominee) return false;
+      const previous = election.nomination();
+      const latest = election.latestRank();
+      return !previous || statusFor(previous[1]) === "Away"
+        || (nominee === previous[1] && latest?.[1] === nominee && latest[0] > previous[0]);
+    }
+
+    function canAdmit() {
+      return isHost() && state.phase !== "playing" && !deal;
     }
 
     function render() {
@@ -133,7 +187,7 @@ export async function startApp({
       const revealed = state?.phase === "revealed";
       const roster = state?.players ?? [];
       $("room").hidden = kicked();
-      $("invite").value = inviteUrl(location, room, state?.host ?? anchor);
+      $("invite").value = inviteUrl(shareBase, room, state?.host ?? anchor);
       $("phase").textContent = playing ? "Round in play" : revealed ? "Round revealed" : "Lobby";
       $("status").textContent = kicked() ? "The host removed you from the room." : !state ? "Connecting to the room…"
         : !roster.some(player => player.id === id) ? "Waiting for a seat…"
@@ -157,7 +211,10 @@ export async function startApp({
       $("role").textContent = currentCard && showing
         ? card.location === null ? "You are the spy." : `Location · ${card.location}` : "";
       const voters = state?.voters ?? [];
-      const nameFor = peer => roster.find(player => player.id === peer)?.name;
+      const duplicateNames = new Set(roster.map(player => player.name.toLowerCase())).size < roster.length;
+      const names = new Map(roster.map((player, index) =>
+        [player.id, duplicateNames ? `${index + 1}. ${player.name}` : player.name]));
+      const nameFor = peer => names.get(peer);
       const alreadyVoted = spyVote?.round === state?.round && voters.includes(spyVote?.suspect);
       $("spy-ballot").hidden = !playing || !voters.includes(id) || alreadyVoted;
       const voterKey = JSON.stringify(voters.map(peer => [peer, nameFor(peer)]));
@@ -177,8 +234,11 @@ export async function startApp({
         $("suspect").value = voters.includes(previous) ? previous : "";
       }
       $("vote-progress").hidden = !playing || !voters.includes(id);
+      const voteConfirmed = alreadyVoted && (isHost() ? spyVotes.get(id) === spyVote.suspect
+        : confirmedSpyVote?.round === state.round && confirmedSpyVote.suspect === spyVote.suspect);
       $("vote-progress").textContent = playing
-        ? `${state.voteCount ?? 0} of ${voters.length} voted.${alreadyVoted ? " Your vote is in." : ""}` : "";
+        ? `${state.voteCount ?? 0} of ${voters.length} voted.${voteConfirmed ? " Your vote is in."
+          : alreadyVoted ? " Vote saved. Waiting for the host to confirm." : ""}` : "";
       $("result").hidden = !revealed || kicked();
       let result = revealed ? `${nameFor(state.spy)} was the spy. Location · ${state.location}` : "";
       if (revealed && state.tally?.length) {
@@ -195,16 +255,16 @@ export async function startApp({
       $("stop").hidden = !isHost() || !playing;
       const nominee = candidate();
       $("takeover").hidden = !nominee || kicked();
-      $("takeover").disabled = ballot?.term === state?.term;
-      $("takeover").textContent = ballot?.term === state?.term ? "Waiting for takeover votes"
-        : nominee ? `Vote to make ${roster.find(player => player.id === nominee).name} host` : "";
+      $("takeover").disabled = !canCastTakeover(nominee);
+      $("takeover").textContent = canCastTakeover(nominee) ? `Vote to make ${nameFor(nominee)} host`
+        : nominee ? "Waiting for takeover votes" : "";
       const rosterKey = JSON.stringify([state?.host, roster, roster.map(player => statusFor(player.id))]);
       if (rosterKey !== renderedRoster) {
         renderedRoster = rosterKey;
         $("players").replaceChildren(...roster.map(player => {
           const row = document.createElement("li");
           const label = document.createElement("span");
-          label.textContent = player.name + (player.id === state.host ? " · Host" : "");
+          label.textContent = nameFor(player.id) + (player.id === state.host ? " · Host" : "");
           const tools = document.createElement("div");
           tools.className = "player-tools";
           const path = document.createElement("span");
@@ -215,9 +275,9 @@ export async function startApp({
             kickButton.type = "button";
             kickButton.className = "secondary kick";
             kickButton.textContent = "Kick";
-            kickButton.setAttribute("aria-label", `Kick ${player.name}`);
+            kickButton.setAttribute("aria-label", `Kick ${nameFor(player.id)}`);
             kickButton.onclick = () => {
-              if (browser.confirm(`Kick ${player.name} from this room?`)) kickPlayer(player.id);
+              if (browser.confirm(`Kick ${nameFor(player.id)} from this room?`)) kickPlayer(player.id);
             };
             tools.append(kickButton);
           }
@@ -227,7 +287,7 @@ export async function startApp({
       }
       $("connection-details").hidden = !roster.some(player => statusFor(player.id) === "Relay");
       $("connection-info").textContent = browser.isSecureContext === false
-        ? "This page is on an insecure origin. Try the same game over HTTPS to compare." : "";
+        ? "Page loaded over HTTP." : "";
       const errors = roster.filter(player => statusFor(player.id) === "Relay").map(player =>
         `${player.name} · ${link.detail?.(player.id) ?? "Using the iroh relay"}`);
       const errorsKey = JSON.stringify(errors);
@@ -243,6 +303,10 @@ export async function startApp({
 
     function revise(fields) {
       state = { ...state, ...fields, version: state.version + 1 };
+      if (fields.players) {
+        state.electorate = createElectorate(room, state, link.sign);
+        syncElection();
+      }
       save();
       render();
     }
@@ -251,12 +315,24 @@ export async function startApp({
       link.send(peer, message);
     }
 
+    function snapshotMessage(snapshot) {
+      return JSON.stringify(["spyfall-room-state/1", room, snapshot]);
+    }
+
+    function publicUpdate() {
+      if (isHost() && latestSnapshot?.snapshot !== state) {
+        latestSnapshot = { snapshot: state, snapshotSignature: link.sign(snapshotMessage(state)) };
+      }
+      return latestSnapshot?.snapshot === state ? latestSnapshot : {};
+    }
+
     function pulse() {
       if (kicked()) {
         render();
         return;
       }
       const peers = new Set(state?.players.map(player => player.id) ?? []);
+      const update = publicUpdate();
       peers.add(anchor);
       peers.delete(id);
       for (const peer of peers) {
@@ -266,9 +342,14 @@ export async function startApp({
           known.reset = true;
         }
         send(peer, {
-          type: "presence", name, vote: ballot,
-          snapshot: isHost() ? state : undefined,
+          type: "presence", name, term: state?.term, version: state?.version,
+          signedSnapshot: Boolean(update.snapshotSignature),
+          election: election?.outgoing(),
+          takeover: takeovers.get(known?.term),
+          ...(known?.term !== state?.term || known?.version !== state?.version || !known?.signedSnapshot ? update : {}),
           spyVote: peer === state?.host ? spyVote : undefined,
+          confirmedSpyVote: isHost() && state.phase === "playing" && spyVotes.has(peer)
+            ? { round: state.round, suspect: spyVotes.get(peer) } : undefined,
         });
         if (isHost() && deal?.roster.includes(peer) && !acknowledgments.has(peer)) {
           send(peer, { type: "role", round: deal.round, location: deal.spy === peer ? null : deal.location });
@@ -277,20 +358,22 @@ export async function startApp({
       render();
     }
 
-    function acceptSnapshot(peer, incoming) {
-      if (!validSnapshot(incoming) || incoming.host !== peer) return;
+    function acceptSnapshot(peer, incoming, signature) {
+      if (!validSnapshot(incoming)) return;
       if (!state) {
-        if (peer !== anchor) return;
-      } else if (incoming.term !== state.term || peer !== state.host || incoming.version <= state.version) {
+        if (incoming.host !== anchor) return;
+      } else if (incoming.term !== state.term || incoming.host !== state.host || incoming.version < state.version) {
         return;
       }
+      if (incoming.version === state?.version && latestSnapshot?.snapshot === state) return;
+      const signed = Array.isArray(signature) && link.verify(incoming.host, snapshotMessage(incoming), signature);
+      if (!signed && (signature !== undefined || incoming.host !== peer || incoming.version === state?.version)) return;
+      if (incoming.version === state?.version && snapshotMessage(incoming) !== snapshotMessage(state)) return;
+      latestSnapshot = signed ? { snapshot: incoming, snapshotSignature: signature } : null;
       state = incoming;
       if (spyVote && (incoming.phase !== "playing" || spyVote.round !== incoming.round
           || !incoming.voters?.includes(spyVote.suspect))) spyVote = null;
-      if (ballot && !incoming.players.some(player => player.id === ballot.candidate)) {
-        votes.delete(id);
-        ballot = null;
-      }
+      syncElection();
       if (kicked()) {
         card = spyVote = null;
         for (const player of state.players) link.reset(player.id);
@@ -361,52 +444,64 @@ export async function startApp({
       } else if (deal || state.phase !== "lobby") {
         Object.assign(update, clearRound());
       }
-      votes.delete(peer);
-      if (ballot?.candidate === peer) ballot = null;
       revise(update);
-      send(peer, { type: "presence", snapshot: state });
+      send(peer, { type: "presence", term: state.term, ...publicUpdate() });
       completeVoting();
       pulse();
     }
 
-    function confirmTakeover() {
-      if (!state) return;
-      const roster = state.players;
-      for (const player of roster) {
-        if (player.id === state.host) continue;
-        const selected = roster.filter(voter => votes.get(voter.id)?.term === state.term
-          && votes.get(voter.id).candidate === player.id).length;
-        if (!core.has_majority(selected, roster.length)) continue;
-        // A majority abandons the current round and opens a fresh lobby.
-        state = { term: state.term + 1, version: 1, host: player.id, players: roster,
-          kicked: state.kicked, ...clearRound() };
-        votes.clear();
-        history.replaceState(null, "", inviteUrl(location, room, state.host));
-        anchor = state.host;
-        save();
-        break;
+    function applyTakeover(proof) {
+      if (!state || !verifyTakeover(room, proof, state.term, state.host, link.verify, core.has_majority)) return;
+      const [, , seats, excluded] = proof.electorate.data;
+      takeovers.set(state.term, proof);
+      state = {
+        term: state.term + 1, version: 1, host: proof.nominee,
+        players: seats.map(([id, name]) => ({ id, name })), kicked: excluded, ...clearRound(),
+      };
+      if (isHost()) {
+        state.electorate = createElectorate(room, state, link.sign);
+        state.version++;
       }
+      syncElection();
+      anchor = state.host;
+      history.replaceState(null, "", inviteUrl(pageAddress, room, state.host));
+      save();
+    }
+
+    function updateElection(peer, message) {
+      if (!election || !message) return;
+      const before = JSON.stringify(election.saved());
+      election.receive(peer, message);
+      if (before !== JSON.stringify(election.saved())) save();
+      const proof = election.proof();
+      if (proof) applyTakeover(proof);
     }
 
     function receive(peer, message, path) {
-      if (!message || !ID.test(peer) || peer === id || kicked()) return;
+      if (!announced || !message || !ID.test(peer) || peer === id || kicked()) return;
+      if (message.type === "presence" && message.takeover) applyTakeover(message.takeover);
       if (state?.kicked?.includes(peer)) {
-        if (isHost() && message.type === "presence") send(peer, { type: "presence", snapshot: state });
+        if (message.type === "presence" && (isHost() || takeovers.has(message.term))) {
+          send(peer, { type: "presence", term: state.term, takeover: takeovers.get(message.term),
+            ...publicUpdate() });
+        }
         return;
       }
       const known = state?.players.some(player => player.id === peer) || peer === anchor;
-      if (!known && (!isHost() || message.type !== "presence" || state.phase !== "lobby")) return;
-      seen.set(peer, { at: Date.now(), path });
+      if (!known && (message.type !== "presence" || !canAdmit())) return;
+      seen.set(peer, {
+        ...seen.get(peer), at: Date.now(), path, reset: false,
+        ...(message.type === "presence" ? {
+          term: message.term, version: message.version, signedSnapshot: message.signedSnapshot,
+        } : {}),
+      });
       if (message.type === "presence") {
-        if (known && state && message.vote?.term === state.term
-            && state.players.some(player => player.id === message.vote.candidate)) {
-          if (!votes.has(peer)) votes.set(peer, message.vote);
-          confirmTakeover();
-        }
-        if (message.snapshot) acceptSnapshot(peer, message.snapshot);
+        if (known && message.term === state?.term) updateElection(peer, message.election);
+        if (message.snapshot) acceptSnapshot(peer, message.snapshot, message.snapshotSignature);
+        if (peer === state?.host) confirmedSpyVote = message.confirmedSpyVote ?? null;
         if (known && message.spyVote) recordVote(peer, message.spyVote);
         const remoteName = typeof message.name === "string" ? message.name.trim().slice(0, 24) : "";
-        if (isHost() && state.phase === "lobby" && !deal && !known && remoteName && state.players.length < 10) {
+        if (canAdmit() && !known && remoteName && state.players.length < 10) {
           revise({ players: [...state.players, { id: peer, name: remoteName }] });
           pulse();
         }
@@ -430,13 +525,24 @@ export async function startApp({
     }
     if (deal?.roster.includes(id)) acknowledgments.add(id);
     if (isHost() && state.phase === "playing" && !state.voters && deal) {
-      revise({ voters: deal.roster, voteCount: 0 });
+      state = { ...state, voters: deal.roster, voteCount: 0, version: state.version + 1 };
     }
-    if (ballot) votes.set(id, ballot);
-    history.replaceState(null, "", inviteUrl(location, room, state?.host ?? anchor));
+    if (isHost() && !state.electorate) {
+      state.electorate = createElectorate(room, state, link.sign);
+      state.version++;
+    }
+    syncElection(saved?.election);
+    try {
+      save();
+    } catch (error) {
+      void link.close?.().catch(() => {});
+      throw new RoomStorageError("The room could not be saved. Free up site storage or allow local storage, then try again.",
+        { cause: error });
+    }
+    history.replaceState(null, "", inviteUrl(pageAddress, room, state?.host ?? anchor));
     $("entry").hidden = true;
     $("room").hidden = false;
-    save();
+    announced = true;
 
     $("start").onclick = () => {
       const players = eligible();
@@ -477,16 +583,44 @@ export async function startApp({
     };
     $("takeover").onclick = () => {
       const nominee = candidate();
-      if (!nominee || ballot?.term === state.term) return;
-      ballot = { term: state.term, candidate: nominee };
-      votes.set(id, ballot);
+      if (!canCastTakeover(nominee)) return;
+      election.cast(nominee);
       save();
-      confirmTakeover();
+      const proof = election.proof();
+      if (proof) applyTakeover(proof);
       pulse();
     };
     $("show-role").onclick = () => {
       showing = !showing;
       render();
+    };
+    function explainShareAddress() {
+      $("share-address-status").textContent = localOnly(shareBase)
+        ? "This address only works on this device. Enter the game’s LAN or hosted URL to share it with others."
+        : "";
+    }
+
+    $("share-url").placeholder = pageAddress.href;
+    $("share-url").value = shareBase.href;
+    $("share-address").open = localOnly(shareBase);
+    explainShareAddress();
+    $("share-address-form").onsubmit = event => {
+      event.preventDefault();
+      const input = $("share-url").value.trim();
+      const next = input ? shareAddress(input) : pageAddress;
+      if (!next) {
+        $("share-address-status").textContent = "Enter a full game URL starting with http:// or https://.";
+        return;
+      }
+      shareBase = next;
+      $("share-url").value = shareBase.href;
+      $("invite").value = inviteUrl(shareBase, room, state?.host ?? anchor);
+      explainShareAddress();
+      try {
+        storage.setItem(shareUrlKey, JSON.stringify(shareBase.href));
+      } catch {
+        $("share-address-status").textContent = "The invite was updated for this tab. The address could not be saved.";
+      }
     };
     $("copy").onclick = async () => {
       try {
@@ -532,7 +666,8 @@ export async function startApp({
     try {
       await enter(name, room, anchor, session);
     } catch (error) {
-      $("status").textContent = "Could not start the connection. Try again.";
+      $("status").textContent = error instanceof RoomStorageError
+        ? error.message : "Could not start the connection. Try again.";
       $("enter").disabled = false;
       console.error(error);
     }

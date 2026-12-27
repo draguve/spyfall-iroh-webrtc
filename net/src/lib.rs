@@ -1,4 +1,4 @@
-use iroh::SecretKey;
+use iroh::{EndpointId, SecretKey, Signature};
 use iroh_webrtc_transport::browser::{
     BrowserDialOptions, BrowserWebRtcAcceptor, BrowserWebRtcConnection, BrowserWebRtcNode,
     BrowserWebRtcNodeConfig, BrowserWebRtcStream,
@@ -11,6 +11,7 @@ const ALPN: &[u8] = b"spyfall/1";
 pub struct BrowserNode {
     node: BrowserWebRtcNode,
     acceptor: BrowserWebRtcAcceptor,
+    secret_key: SecretKey,
 }
 
 #[wasm_bindgen]
@@ -18,21 +19,31 @@ pub async fn start_node(seed: Vec<u8>) -> Result<BrowserNode, JsValue> {
     let seed: [u8; 32] = seed
         .try_into()
         .map_err(|_| JsValue::from_str("Invalid endpoint key"))?;
-    let node = BrowserWebRtcNode::builder(
-        BrowserWebRtcNodeConfig::default(),
-        SecretKey::from_bytes(&seed),
-    )
-    .accept_facade(ALPN)
-    .spawn()
-    .await?;
+    let secret_key = SecretKey::from_bytes(&seed);
+    let node = BrowserWebRtcNode::builder(BrowserWebRtcNodeConfig::default(), secret_key.clone())
+        .accept_facade(ALPN)
+        .spawn()
+        .await?;
     let acceptor = node.accept(ALPN).await?;
-    Ok(BrowserNode { node, acceptor })
+    Ok(BrowserNode {
+        node,
+        acceptor,
+        secret_key,
+    })
 }
 
 #[wasm_bindgen]
 impl BrowserNode {
     pub fn id(&self) -> String {
         self.node.endpoint_id().into()
+    }
+
+    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+        self.secret_key.sign(message).to_bytes().to_vec()
+    }
+
+    pub async fn close(&self) -> Result<(), JsValue> {
+        self.node.close("spyfall room closed").await
     }
 
     pub async fn connect(&self, peer: String, relay: bool) -> Result<Connection, JsValue> {
@@ -52,6 +63,18 @@ impl BrowserNode {
             .ok_or_else(|| JsValue::from_str("Endpoint closed"))?;
         Ok(Connection(connection))
     }
+}
+
+#[wasm_bindgen]
+pub fn verify_signature(peer: &str, message: &[u8], signature: &[u8]) -> bool {
+    let (Ok(peer), Ok(signature)) = (
+        peer.parse::<EndpointId>(),
+        <&[u8; Signature::LENGTH]>::try_from(signature),
+    ) else {
+        return false;
+    };
+    peer.verify(message, &Signature::from_bytes(signature))
+        .is_ok()
 }
 
 #[wasm_bindgen]
