@@ -1,0 +1,31 @@
+:root {
+  font-family: system-ui, sans-serif;
+  color: #202724;
+  background: #f3f2e9;
+  line-height: 1.5;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 37rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+header { border-bottom: 2px solid #243c34; margin-bottom: 1.5rem; }
+h1 { font-family: Georgia, serif; font-size: clamp(2.75rem, 12vw, 5rem); line-height: 1; margin: 0; }
+h2, p { margin: 0; }
+h2 { font-size: 1.3rem; }
+#status { min-height: 1.5rem; margin-block: .65rem; color: #40554e; }
+.panel, form { background: #fffef8; border: 1px solid #d2d4c5; border-radius: 12px; padding: 1rem; margin-bottom: 1rem; }
+.row, li, .actions { display: flex; justify-content: space-between; align-items: center; gap: .75rem; flex-wrap: wrap; }
+label { display: block; margin-block: .75rem .25rem; }
+input, button { font: inherit; min-height: 44px; border-radius: 7px; padding: .5rem .75rem; }
+input { color: inherit; border: 1px solid #7b897d; width: 100%; background: #fff; }
+button { border: 1px solid #204536; background: #204536; color: white; cursor: pointer; font-weight: 650; }
+button:disabled { opacity: .55; cursor: default; }
+button.secondary, #show-role { color: #204536; background: transparent; }
+form button, .actions:not(:empty), #card, #result { margin-top: .75rem; }
+#role, #result { padding: .75rem; background: #e9efe3; border-radius: 6px; }
+#role { margin-top: .5rem; }
+#timer { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 1.45rem; }
+ul { padding: 0; margin: 1rem 0 0; list-style: none; }
+li { border-top: 1px solid #dddfd1; padding-block: .55rem; }
+li span:first-child { overflow-wrap: anywhere; }
+li span:last-child { font-size: .875rem; color: #40554e; }
+[hidden] { display: none !important; }
