@@ -15,8 +15,8 @@ h2 { font-size: 1.3rem; }
 .panel, form { background: #fffef8; border: 1px solid #d2d4c5; border-radius: 12px; padding: 1rem; margin-bottom: 1rem; }
 .row, li, .actions { display: flex; justify-content: space-between; align-items: center; gap: .75rem; flex-wrap: wrap; }
 label { display: block; margin-block: .75rem .25rem; }
-input, button { font: inherit; min-height: 44px; border-radius: 7px; padding: .5rem .75rem; }
-input { color: inherit; border: 1px solid #7b897d; width: 100%; background: #fff; }
+input, select, button { font: inherit; min-height: 44px; border-radius: 7px; padding: .5rem .75rem; }
+input, select { color: inherit; border: 1px solid #7b897d; width: 100%; background: #fff; }
 button { border: 1px solid #204536; background: #204536; color: white; cursor: pointer; font-weight: 650; }
 button:disabled { opacity: .55; cursor: default; }
 button.secondary, #show-role { color: #204536; background: transparent; }
@@ -26,6 +26,14 @@ form button, .actions:not(:empty), #card, #result { margin-top: .75rem; }
 #timer { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 1.45rem; }
 ul { padding: 0; margin: 1rem 0 0; list-style: none; }
 li { border-top: 1px solid #dddfd1; padding-block: .55rem; }
-li span:first-child { overflow-wrap: anywhere; }
-li span:last-child { font-size: .875rem; color: #40554e; }
+li > span { overflow-wrap: anywhere; }
+.player-tools span { font-size: .875rem; color: #40554e; }
 [hidden] { display: none !important; }
+
+#spy-ballot { padding: 0; border: 0; margin-block: .75rem; }
+#vote-progress { margin-block: .75rem; }
+li .player-tools { display: flex; align-items: center; gap: .65rem; }
+li .kick { color: #6f2b22; border-color: #a17068; }
+#connection-details { margin-top: .75rem; overflow-wrap: anywhere; }
+#connection-details summary { cursor: pointer; }
+#connection-info { margin-top: .5rem; }

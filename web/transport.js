@@ -1,13 +1,21 @@
 const MAX_FRAME = 32_768;
+const FIRST_RELAY_RETRY_MS = 3_000;
+const DIRECT_RETRY_MS = 30_000;
 const encoder = new TextEncoder();
 
 export async function openIroh(seed, room, onMessage) {
   const { default: init, start_node } = await import("./pkg/spyfall_net.js");
   await init();
   const node = await start_node(Uint8Array.from(seed));
+  return attachTransport(node, room, onMessage);
+}
+
+export function attachTransport(node, room, onMessage) {
+  const id = node.id();
   const links = new Map();
   const dialing = new Set();
-  const preferRelay = new Set();
+  const retryAt = new Map();
+  const directErrors = new Map();
 
   function close(link) {
     if (links.get(link.peer) === link) links.delete(link.peer);
@@ -24,7 +32,18 @@ export async function openIroh(seed, room, onMessage) {
   function install(link) {
     const existing = links.get(link.peer);
     // Keep the link initiated by the lower endpoint when both peers dial.
-    if (existing && existing.outbound === (node.id() < link.peer)) return false;
+    if (existing) {
+      if (existing.path === "Direct" && link.path === "Relay") return false;
+      if (existing.path === link.path && existing.outbound === (id < link.peer)) return false;
+    }
+    if (link.path === "Direct") {
+      retryAt.delete(link.peer);
+      directErrors.delete(link.peer);
+    } else if (existing?.path !== "Relay") {
+      // A live relay link confirms the peer is reachable for signaling.
+      const earlyRetry = Date.now() + FIRST_RELAY_RETRY_MS;
+      retryAt.set(link.peer, Math.min(retryAt.get(link.peer) ?? earlyRetry, earlyRetry));
+    }
     if (existing) close(existing);
     links.set(link.peer, link);
     return true;
@@ -84,23 +103,9 @@ export async function openIroh(seed, room, onMessage) {
     }
   }
 
-  async function connect(peer) {
-    if (links.has(peer) || dialing.has(peer) || peer === node.id()) return;
-    dialing.add(peer);
-    let connection;
+  async function dial(peer, path) {
+    const connection = await node.connect(peer, path === "Relay");
     try {
-      let path = "Direct";
-      if (!preferRelay.has(peer)) {
-        try {
-          connection = await node.connect(peer, false);
-        } catch {
-          preferRelay.add(peer);
-        }
-      }
-      if (!connection) {
-        path = "Relay";
-        connection = await node.connect(peer, true);
-      }
       const stream = await connection.open();
       const link = { connection, stream, peer, path, outbound: true, pending: Promise.resolve() };
       if (!install(link)) {
@@ -110,7 +115,27 @@ export async function openIroh(seed, room, onMessage) {
       write(link, { room, path });
       void read(link);
     } catch (error) {
-      if (connection) await connection.close().catch(() => {});
+      await connection.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  async function connect(peer) {
+    if (dialing.has(peer) || peer === id) return;
+    dialing.add(peer);
+    try {
+      if (Date.now() >= (retryAt.get(peer) ?? 0)) {
+        retryAt.set(peer, Date.now() + DIRECT_RETRY_MS);
+        try {
+          await dial(peer, "Direct");
+          return;
+        } catch (error) {
+          directErrors.set(peer, String(error?.message ?? error));
+          console.debug("Spyfall direct connection failed; using iroh relay", error);
+        }
+      }
+      if (!links.has(peer)) await dial(peer, "Relay");
+    } catch (error) {
       console.debug("Spyfall could not dial peer", error);
     } finally {
       dialing.delete(peer);
@@ -120,16 +145,22 @@ export async function openIroh(seed, room, onMessage) {
   void accept();
 
   return {
-    id: node.id(),
+    id,
     send(peer, message) {
       const link = links.get(peer);
       if (link) write(link, { room, message });
-      else void connect(peer);
+      if (!link || (link.path === "Relay" && id < peer && Date.now() >= retryAt.get(peer))) {
+        void connect(peer);
+      }
+    },
+    detail(peer) {
+      const error = directErrors.get(peer);
+      return error ? `WebRTC attempt failed: ${error}` : "Using the iroh relay";
     },
     reset(peer) {
       const link = links.get(peer);
       if (link) close(link);
-      preferRelay.delete(peer);
+      retryAt.delete(peer);
     },
   };
 }

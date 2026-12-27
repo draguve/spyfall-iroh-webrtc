@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>Spyfall</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="./style.css">
   <script type="module" src="./app.js"></script>
 </head>
@@ -24,11 +25,18 @@
           <button id="show-role" type="button" aria-controls="role" aria-expanded="false">Show my role</button>
           <p id="role" hidden></p>
         </div>
+        <form id="spy-ballot" hidden>
+          <label for="suspect">Who is the spy?</label>
+          <select id="suspect" required></select>
+          <button id="cast-vote">Cast vote</button>
+        </form>
+        <p id="vote-progress" role="status" hidden></p>
         <p id="result" hidden></p>
         <div class="actions">
           <button id="start" hidden>Deal roles</button>
           <button id="cancel-deal" class="secondary" hidden>Cancel deal</button>
-          <button id="reveal" hidden>Reveal round</button>
+          <button id="reveal" class="secondary" hidden>Reveal early</button>
+          <button id="stop" class="secondary" hidden>Stop round</button>
           <button id="takeover" hidden></button>
         </div>
       </div>
@@ -37,6 +45,11 @@
         <label for="invite">Room invite</label>
         <input id="invite" readonly>
         <ul id="players"></ul>
+        <details id="connection-details" hidden>
+          <summary>Connection details</summary>
+          <p id="connection-info"></p>
+          <ul id="connection-errors"></ul>
+        </details>
       </section>
     </section>
   </main>
