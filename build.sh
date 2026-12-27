@@ -27,7 +27,7 @@ if [ "${1:-}" != "--core-only" ]; then
 
   transport_override=$(python3 net/prepare-transport.py)
   cargo build --locked --config "$transport_override" --manifest-path net/Cargo.toml --target wasm32-unknown-unknown --release
-  wasm-bindgen --target web --out-dir web/pkg \
+  wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir web/pkg \
     net/target/wasm32-unknown-unknown/release/spyfall_net.wasm
 fi
 

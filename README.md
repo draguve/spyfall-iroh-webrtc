@@ -17,7 +17,24 @@ python3 -m http.server 8000 --directory web
 
 Open [the local game](http://localhost:8000). For phones, serve `web/`, including the generated `web/pkg/`, on an HTTPS static host. Share the invite with the players. Each player needs their own browser profile or device. If the host opens the app at localhost, use **Share address** to enter the exact LAN URL other devices can open, including the port and app path. Clear the field and update the invite to use the current page address again.
 
-For a GitHub Pages project site, publish the built contents of `web/`. Opening the app at `https://OWNER.github.io/REPO/` automatically uses that HTTPS host and repository path in invites. A Pages custom domain works the same way.
+## Deploy to GitHub Pages
+
+In the repository's **Settings → Pages**, set **Source** to **GitHub Actions**. The workflow builds the WebAssembly files and publishes the game when you push a Git tag. Tag a commit that contains the workflow and push the tag to GitHub.
+
+```sh
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+If the `github-pages` environment restricts deployments by ref, allow your release tags under **Settings → Environments → github-pages → Deployment branches and tags**.
+
+### Serve Spyfall at `spyfall.draguve.com`
+
+1. In GitHub **Settings → Pages**, save `spyfall.draguve.com` as the **Custom domain**.
+2. In Cloudflare **DNS → Records**, create a `CNAME` named `spyfall` pointing to `draguve.github.io` and select **DNS only** (gray cloud).
+3. In GitHub **Settings → Pages**, enable **Enforce HTTPS** once the certificate is ready. [GitHub Pages custom domain setup](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site#configuring-a-subdomain)
+
+Open `https://spyfall.draguve.com/` to create a room. Invites use the HTTPS address and path from the browser.
 
 ## Connections and returning players
 
