@@ -538,6 +538,16 @@ try {
   const remainingGuests = roundGuests.filter(tab => tab !== removedGuest);
   const cardsBeforeKick = remainingGuests.map(tab => readState(tab).card);
   const delayedGuest = remainingGuests[0];
+  const recastingGuest = remainingGuests[1];
+  const roundChecklist = delayedGuest.nodes["location-reference"].children[0].children[0].children[0];
+  roundChecklist.checked = true;
+  roundChecklist.onchange();
+  const marksBeforeKick = readState(delayedGuest).markedLocations;
+  vote(delayedGuest, seat(cutA));
+  vote(recastingGuest, seat(removedGuest));
+  pulse(cutRoundTabs, 2);
+  assert.match(delayedGuest.nodes["vote-progress"].textContent, /Your vote is in/);
+  const ballotBeforeKick = readState(delayedGuest).spyVote;
   allowMessage = (_sender, to, message) => {
     if (to === seat(delayedGuest) && message.snapshot?.kicked?.includes(seat(removedGuest))) {
       delete message.snapshot;
@@ -557,7 +567,14 @@ try {
     assert.deepEqual(readState(guest).card, cardsBeforeKick[index]);
     assert.equal(guest.nodes.card.hidden, false);
   }
-  console.log("PASS: guests keep their role cards when a kick after takeover leaves the round in play");
+  assert.deepEqual(readState(delayedGuest).markedLocations, marksBeforeKick);
+  assert.equal(delayedGuest.nodes["location-reference"].children[0].children[0].children[0].checked, true);
+  assert.deepEqual(readState(delayedGuest).spyVote, ballotBeforeKick);
+  assert.equal(delayedGuest.nodes["spy-ballot"].hidden, true);
+  assert.match(delayedGuest.nodes["vote-progress"].textContent, /Your vote is in/);
+  assert.equal(readState(recastingGuest).spyVote, null);
+  assert.equal(recastingGuest.nodes["spy-ballot"].hidden, false);
+  console.log("PASS: a continuing round preserves guest cards, checklists and ballots for remaining players");
 
   const [reducedHost, removedSuccessor, reducedB, reducedC, removedD] = await electionRoom("Reduced");
   const reducedGuests = [removedSuccessor, reducedB, reducedC, removedD];
@@ -879,6 +896,44 @@ try {
   pulse(quorumVoters, 10);
   assert(quorumVoters.every(tab => readState(tab).state.term === 3));
   console.log("PASS: a signed roster received after an inherited kick restores the successor's admitted seat");
+
+  const [carryHost, carryA, carryB, carryC, carryD] = await electionRoom("Carry");
+  const carryE = await open(carryHost.nodes.invite.value, "Carry E");
+  const carryF = await open(carryHost.nodes.invite.value, "Carry F");
+  const carryoverGuests = [carryA, carryB, carryC, carryD, carryE, carryF];
+  pulse([carryHost, ...carryoverGuests], 6);
+  cutBetween([carryHost], carryoverGuests, true);
+  pulse(carryoverGuests, 6);
+  kick(carryHost, "Carry D");
+  const firstKick = readState(carryHost).state.electorate;
+  for (const guest of carryoverGuests) guest.nodes.takeover.onclick();
+  pulse(carryoverGuests, 8);
+  assert.equal(readState(carryB).state.host, seat(carryA));
+
+  const staleGuests = [carryC, carryD, carryE, carryF];
+  cutBetween([carryA, carryB], staleGuests, true);
+  kick(carryA, "Carry F");
+  pulse([carryA, carryB], 3);
+  const secondKick = readState(carryB).state.electorate;
+  assert(secondKick.data[3].includes(seat(carryF)));
+  const carryObserver = players.get(seat(carryB));
+  carryObserver.receive(seat(carryHost), { type: "presence", rosterUpdate: firstKick }, "Direct");
+  assert.deepEqual(readState(carryB).state.electorate.recovery.base, secondKick);
+
+  pulse(staleGuests, 6);
+  for (const guest of staleGuests) guest.nodes.takeover.onclick();
+  pulse(staleGuests, 8);
+  const staleProof = new Map(readState(carryC).takeovers).get(2);
+  assert(staleProof.electorate.data[2].some(([peer]) => peer === seat(carryF)));
+  carryObserver.receive(seat(carryC), { type: "presence", takeover: staleProof }, "Direct");
+  const carriedRoster = readState(carryB).state;
+  assert.equal(carriedRoster.term, 3);
+  for (const removed of [carryD, carryF]) {
+    assert(carriedRoster.kicked.includes(seat(removed)));
+    assert(!carriedRoster.players.some(player => player.id === seat(removed)));
+    assert(!carriedRoster.electorate.data[2].some(([peer]) => peer === seat(removed)));
+  }
+  console.log("PASS: a stale takeover preserves kicks from the signed roster inside a recovery electorate");
 
   const [amendmentHost, amendmentA, amendmentB, amendmentC, amendmentD] = await electionRoom("Amendment");
   const amendmentGuests = [amendmentA, amendmentB, amendmentC, amendmentD];

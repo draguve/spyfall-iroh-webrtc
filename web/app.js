@@ -256,8 +256,9 @@ export async function startApp({
       const left = playing ? core.seconds_left(state.deadline, Date.now()) : 0;
       $("timer").textContent = playing ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : "";
       const currentCard = !kicked() && playing && card?.round === state.round;
-      if (renderedRound !== state?.round) {
-        renderedRound = state?.round;
+      const visibleRound = playing || revealed ? state.round : undefined;
+      if (renderedRound !== visibleRound) {
+        renderedRound = visibleRound;
         $("round-locations").open = false;
         showing = false;
       }
@@ -615,13 +616,15 @@ export async function startApp({
       pulse();
     }
 
-    function clearRound({ keepCard = false } = {}) {
-      if (!keepCard) card = null;
-      deal = spyVote = null;
+    function clearRound({ keepPrivate = false } = {}) {
+      if (!keepPrivate) {
+        card = spyVote = confirmedSpyVote = null;
+        markedLocations.clear();
+      }
+      deal = null;
       spyVotes.clear();
       acknowledgments.clear();
-      markedLocations.clear();
-      return { phase: "lobby", round: undefined, deadline: undefined, voters: undefined,
+      return { phase: "lobby", round: keepPrivate ? state.round : undefined, deadline: undefined, voters: undefined,
         voteCount: undefined, location: undefined, spy: undefined, tally: undefined, ballots: undefined,
         roundLocations: undefined, starter: undefined, starterRoll: undefined };
     }
@@ -730,11 +733,11 @@ export async function startApp({
           && kicked.length === (state.kicked?.length ?? 0)
           && players.every((player, index) => player.id === state.players[index].id)) return;
       if (state.voters?.some(peer => kicked.includes(peer))) {
-        // The current host's roster can arrive before its round snapshot.
-        // Keep the guest's card in case that snapshot continues the round.
-        const keepCard = !isHost() && !kicked.includes(id) && !kicked.includes(state.host)
+        // The roster can arrive before the round snapshot. Keep the round ID
+        // with the guest's private state so a snapshot for that round can restore play.
+        const keepPrivate = !isHost() && !kicked.includes(id) && !kicked.includes(state.host)
           && state.phase === "playing" && !state.voters.some(peer => excluded.includes(peer));
-        Object.assign(fields, clearRound({ keepCard }));
+        Object.assign(fields, clearRound({ keepPrivate }));
       }
       if (isHost() && !kicked.includes(id)) revise(fields);
       else {
@@ -824,7 +827,7 @@ export async function startApp({
       if (!state || !verifyTakeover(room, proof, state.term, state.host, link.verify, core.has_majority,
         takeovers.get(state.term - 1), takeovers)) return;
       const [, , seats, excluded] = proof.electorate.data;
-      const previous = state.electorate;
+      const previous = rosterBase();
       rememberProof(state.term, proof);
       const previousHosts = state.hostHistory
         ?? [...takeovers].sort(([a], [b]) => a - b).map(([, entry]) => entry.electorate.data[1]);
@@ -835,7 +838,9 @@ export async function startApp({
         electorate: successorElectorate(proof), ...clearRound(),
       };
       syncElection();
-      receiveRosterUpdate(previous);
+      if (electorateRevision(previous) > electorateRevision(proof.electorate.recovery?.base)) {
+        receiveRosterUpdate(previous);
+      }
       for (const update of rosterUpdates.values()) reconcileRoster(update);
       anchor = state.host;
       history.replaceState(null, "", inviteUrl(pageAddress, room, state.host));
